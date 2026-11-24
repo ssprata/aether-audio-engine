@@ -61,6 +61,7 @@ let state = {
   duration: 0,
   shuffle: false,
   unshuffledQueue: null,
+  _cachedShuffledPlaylist: null,
   repeat: 'none', // 'none', 'one', 'all'
   searchPlatforms: ['youtube', 'spotify', 'soundcloud'],
   customThemes: [],
@@ -378,6 +379,27 @@ const AetherAudioEngine = {
       clearTimeout(this.crossfadeTimer);
       this.crossfadeTimer = null;
     }
+    if (this.ctx && this.initialized) {
+      try {
+        const now = this.ctx.currentTime;
+        if (this.deckA && this.deckA.gainNode) {
+          this.deckA.gainNode.gain.cancelScheduledValues(now);
+          this.deckA.gainNode.gain.setValueAtTime(this.activeDeckId === 'A' ? 1.0 : 0.0, now);
+          if (this.deckA.eq && this.deckA.eq.low) {
+            this.deckA.eq.low.gain.cancelScheduledValues(now);
+            this.deckA.eq.low.gain.setValueAtTime(0, now);
+          }
+        }
+        if (this.deckB && this.deckB.gainNode) {
+          this.deckB.gainNode.gain.cancelScheduledValues(now);
+          this.deckB.gainNode.gain.setValueAtTime(this.activeDeckId === 'B' ? 1.0 : 0.0, now);
+          if (this.deckB.eq && this.deckB.eq.low) {
+            this.deckB.eq.low.gain.cancelScheduledValues(now);
+            this.deckB.eq.low.gain.setValueAtTime(0, now);
+          }
+        }
+      } catch (e) {}
+    }
   },
 
   executeCrossfade({ duration = 12, curveType = 'bass_swap', outgoingDeck = null, incomingDeck = null, onComplete = null } = {}) {
@@ -391,7 +413,25 @@ const AetherAudioEngine = {
     const outgoing = outgoingDeck || this.getActiveDeck();
     const incoming = incomingDeck || this.getInactiveDeck();
     const startTime = this.ctx.currentTime;
-    const dur = Math.max(1, duration);
+    const dur = Math.max(0, duration);
+
+    // Gapless mode: 0 seconds or immediate transition
+    if (dur <= 0.1) {
+      const now = this.ctx.currentTime;
+      outgoing.gainNode.gain.cancelScheduledValues(now);
+      incoming.gainNode.gain.cancelScheduledValues(now);
+      outgoing.gainNode.gain.setValueAtTime(0.0, now);
+      incoming.gainNode.gain.setValueAtTime(1.0, now);
+      if (outgoing.audio) {
+        try {
+          outgoing.audio.pause();
+          outgoing.audio.currentTime = 0;
+        } catch (e) {}
+      }
+      if (typeof window.applyVolume === 'function') window.applyVolume();
+      if (typeof onComplete === 'function') onComplete();
+      return;
+    }
 
     // Cancel scheduled parameter changes
     outgoing.gainNode.gain.cancelScheduledValues(startTime);
@@ -406,6 +446,7 @@ const AetherAudioEngine = {
     for (let i = 0; i < steps; i++) {
       const t = i / (steps - 1);
       if (curveType === 'equal_power' || curveType === 'bass_swap') {
+        // Equal-power crossfade curve
         outCurve[i] = Math.cos(t * 0.5 * Math.PI);
         inCurve[i] = Math.sin(t * 0.5 * Math.PI);
       } else if (curveType === 'smooth') {
@@ -440,8 +481,12 @@ const AetherAudioEngine = {
     this.crossfadeTimer = setTimeout(() => {
       try {
         const now = this.ctx.currentTime;
+        outgoing.gainNode.gain.cancelScheduledValues(now);
+        incoming.gainNode.gain.cancelScheduledValues(now);
         outgoing.gainNode.gain.setValueAtTime(0.0, now);
         incoming.gainNode.gain.setValueAtTime(1.0, now);
+        outgoing.eq.low.gain.cancelScheduledValues(now);
+        incoming.eq.low.gain.cancelScheduledValues(now);
         outgoing.eq.low.gain.setValueAtTime(0, now);
         incoming.eq.low.gain.setValueAtTime(0, now);
         if (outgoing.audio) {
@@ -487,6 +532,163 @@ const AetherAudioEngine = {
         this.deckB.gainNode.gain.setValueAtTime(this.activeDeckId === 'B' ? 1.0 : 0.0, now);
         this.deckA.eq.low.gain.setValueAtTime(0, now);
         this.deckB.eq.low.gain.setValueAtTime(0, now);
+      } catch (e) {}
+    }
+  }
+};
+
+// ============================================================================
+// PLAYBACK STATE MACHINE & ISOLATED PREVIEW CONTROLLER
+// ============================================================================
+const PlaybackState = {
+  IDLE: 'idle',
+  LOADING: 'loading',
+  PLAYING: 'playing',
+  PAUSED: 'paused',
+  BUFFERING: 'buffering',
+  ERROR: 'error',
+  PREVIEWING: 'previewing'
+};
+
+const AetherPlaybackStateMachine = {
+  current: PlaybackState.IDLE,
+  previous: PlaybackState.IDLE,
+  transitions: {
+    [PlaybackState.IDLE]: [PlaybackState.LOADING, PlaybackState.PREVIEWING, PlaybackState.ERROR],
+    [PlaybackState.LOADING]: [PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.ERROR, PlaybackState.IDLE],
+    [PlaybackState.PLAYING]: [PlaybackState.PAUSED, PlaybackState.BUFFERING, PlaybackState.LOADING, PlaybackState.PREVIEWING, PlaybackState.IDLE, PlaybackState.ERROR],
+    [PlaybackState.PAUSED]: [PlaybackState.PLAYING, PlaybackState.LOADING, PlaybackState.PREVIEWING, PlaybackState.IDLE],
+    [PlaybackState.BUFFERING]: [PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.ERROR, PlaybackState.IDLE],
+    [PlaybackState.ERROR]: [PlaybackState.LOADING, PlaybackState.IDLE],
+    [PlaybackState.PREVIEWING]: [PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.IDLE, PlaybackState.ERROR]
+  },
+
+  transition(nextState, meta = {}) {
+    const valid = this.transitions[this.current] && this.transitions[this.current].includes(nextState);
+    if (!valid && nextState !== this.current) {
+      console.warn(`[StateMachine] Transition from ${this.current} to ${nextState}`);
+    }
+    this.previous = this.current;
+    this.current = nextState;
+    state.playbackState = nextState;
+    try {
+      window.dispatchEvent(new CustomEvent('aether:playbackstatechange', {
+        detail: { current: this.current, previous: this.previous, meta }
+      }));
+    } catch (e) {}
+    return this.current;
+  },
+
+  is(stateName) {
+    return this.current === stateName;
+  }
+};
+
+const AetherPreviewController = {
+  audio: null,
+  activePreviewUrl: null,
+  activeTrackMeta: null,
+  savedMainVolume: null,
+  isDucked: false,
+
+  init() {
+    if (this.audio) return;
+    this.audio = new Audio();
+    this.audio.preload = 'none';
+
+    this.audio.onended = () => {
+      this.stopPreview();
+    };
+
+    this.audio.onerror = (err) => {
+      console.warn('[PreviewController] Preview playback error:', err);
+      this.stopPreview();
+    };
+  },
+
+  playPreview(previewUrl, trackMeta = null) {
+    if (!previewUrl) {
+      if (typeof showToast === 'function') showToast('No preview available for this track');
+      return;
+    }
+    this.init();
+
+    // If clicking same preview that is already playing, toggle stop
+    if (this.activePreviewUrl === previewUrl && !this.audio.paused) {
+      this.stopPreview();
+      return;
+    }
+
+    // Stop existing preview cleanly
+    if (this.activePreviewUrl) {
+      this.stopPreview();
+    }
+
+    this.activePreviewUrl = previewUrl;
+    this.activeTrackMeta = trackMeta;
+
+    // Duck main player volume smoothly if currently playing
+    if (state.isPlaying && AetherAudioEngine && AetherAudioEngine.masterGain && AetherAudioEngine.ctx) {
+      try {
+        const now = AetherAudioEngine.ctx.currentTime;
+        const currentVol = (state.isMuted ? 0 : (state.volume || 70)) / 100;
+        this.savedMainVolume = currentVol;
+        const ducked = Math.max(0.01, currentVol * 0.15);
+        AetherAudioEngine.masterGain.gain.cancelScheduledValues(now);
+        AetherAudioEngine.masterGain.gain.setTargetAtTime(ducked, now, 0.1);
+        this.isDucked = true;
+      } catch (e) {}
+    }
+
+    AetherPlaybackStateMachine.transition(PlaybackState.PREVIEWING, { previewUrl, trackMeta });
+
+    this.audio.src = previewUrl;
+    this.audio.currentTime = 0;
+    this.audio.play().catch(e => {
+      console.warn('[PreviewController] play error:', e);
+      this.stopPreview();
+    });
+
+    try {
+      window.dispatchEvent(new CustomEvent('aether:previewstate', {
+        detail: { active: true, previewUrl, trackMeta }
+      }));
+    } catch (e) {}
+  },
+
+  stopPreview() {
+    if (!this.audio) return;
+    try {
+      this.audio.pause();
+      this.audio.removeAttribute('src');
+      this.audio.load();
+    } catch (e) {}
+
+    // Restore ducked main volume
+    if (this.isDucked && AetherAudioEngine && AetherAudioEngine.masterGain && AetherAudioEngine.ctx) {
+      try {
+        const now = AetherAudioEngine.ctx.currentTime;
+        const vol = (state.isMuted ? 0 : (state.volume || 70)) / 100;
+        const eff = vol > 0 ? Math.max(0.005, Math.pow(vol, 2.2)) : 0;
+        AetherAudioEngine.masterGain.gain.cancelScheduledValues(now);
+        AetherAudioEngine.masterGain.gain.setTargetAtTime(eff, now, 0.15);
+      } catch (e) {}
+      this.isDucked = false;
+    }
+
+    const wasActive = !!this.activePreviewUrl;
+    this.activePreviewUrl = null;
+    this.activeTrackMeta = null;
+
+    if (AetherPlaybackStateMachine.is(PlaybackState.PREVIEWING)) {
+      AetherPlaybackStateMachine.transition(state.isPlaying ? PlaybackState.PLAYING : PlaybackState.PAUSED);
+    }
+
+    if (wasActive) {
+      try {
+        window.dispatchEvent(new CustomEvent('aether:previewstate', {
+          detail: { active: false }
+        }));
       } catch (e) {}
     }
   }
@@ -3013,6 +3215,7 @@ function savePlaybackSession() {
   const session = {
     playQueue: state.playQueue,
     unshuffledQueue: state.unshuffledQueue || null,
+    _cachedShuffledPlaylist: state._cachedShuffledPlaylist || null,
     currentQueueIndex: state.currentQueueIndex,
     currentSong: state.currentSong,
     playbackPosition: state.playbackPosition || 0,
@@ -3068,6 +3271,7 @@ async function restorePlaybackSession() {
 
   state.playQueue = session.playQueue;
   state.unshuffledQueue = Array.isArray(session.unshuffledQueue) ? session.unshuffledQueue : null;
+  state._cachedShuffledPlaylist = (session._cachedShuffledPlaylist && typeof session._cachedShuffledPlaylist === 'object') ? session._cachedShuffledPlaylist : null;
   state.currentQueueIndex = (typeof session.currentQueueIndex === 'number' && session.currentQueueIndex >= 0 && session.currentQueueIndex < session.playQueue.length)
     ? session.currentQueueIndex
     : 0;
@@ -4279,6 +4483,40 @@ function setupEventListeners() {
   // Modal Playlist Select Closes
   document.getElementById('btnCloseModal').addEventListener('click', () => {
     document.getElementById('playlistModal').classList.remove('active');
+    songToAdd = null;
+    state.tempModalAddSongs = null;
+  });
+
+  document.getElementById('btnModalCreatePlaylist')?.addEventListener('click', async () => {
+    const name = await showPromptModal('New Playlist', 'Enter playlist name:', 'My Playlist');
+    if (!name || !name.trim()) return;
+    const cleanName = name.trim();
+    const newPl = {
+      id: 'pl-' + Date.now(),
+      name: cleanName,
+      songs: [],
+      createdAt: new Date().toLocaleDateString()
+    };
+    state.playlists.push(newPl);
+
+    if (songToAdd) {
+      newPl.songs.push(songToAdd);
+      savePlaylists();
+      renderPlaylists();
+      showToast(`Created "${cleanName}" & added "${songToAdd.title}"`);
+      songToAdd = null;
+    } else if (state.tempModalAddSongs && state.tempModalAddSongs.length > 0) {
+      newPl.songs.push(...state.tempModalAddSongs);
+      savePlaylists();
+      renderPlaylists();
+      showToast(`Created "${cleanName}" & added ${state.tempModalAddSongs.length} tracks`);
+      state.tempModalAddSongs = null;
+    } else {
+      savePlaylists();
+      renderPlaylists();
+      showToast(`Playlist "${cleanName}" created!`);
+    }
+    document.getElementById('playlistModal').classList.remove('active');
   });
 
   // Mobile Mini Player click -> Open Full Now Playing Sheet
@@ -4913,6 +5151,11 @@ function handleGoBack() {
 }
 
 function switchTab(tabName, options = {}) {
+  // Ensure any active preview stops immediately on tab navigation
+  if (window.AetherPreviewController) {
+    AetherPreviewController.stopPreview();
+  }
+
   // Ensure UI visibility is restored whenever switching views
   if (!isAppVisible || document.body.classList.contains('app-backgrounded')) {
     window.setAppVisibilityState(true);
@@ -6036,38 +6279,98 @@ function setShuffleState(enabled, showFeedback = true) {
 
   if (state.shuffle) {
     // ENABLING SHUFFLE:
-    // 1. Keep unshuffledQueue as the pristine reference of playlist/queue before shuffle
     if (state.playQueue && state.playQueue.length > 0) {
-      if (!state.unshuffledQueue || state.unshuffledQueue.length === 0) {
-        state.unshuffledQueue = state.playQueue.map(s => ({ ...s }));
+      // 1. Resolve full playlist pool (if playing inside a playlist or system downloaded)
+      let fullPlaylistSongs = null;
+      if (state.currentPlaylistId === 'system_downloaded' && state.offlineTracks && state.offlineTracks.length > 0) {
+        fullPlaylistSongs = state.offlineTracks;
+      } else if (state.currentPlaylistId) {
+        const pl = state.playlists.find(p => p.id === state.currentPlaylistId);
+        if (pl && pl.songs && pl.songs.length > 0) {
+          fullPlaylistSongs = pl.songs;
+        }
       }
 
-      // 2. Past tracks (0 to currentQueueIndex) MUST remain intact so Previous navigation works!
-      // Only future tracks (currentQueueIndex + 1 to end) are shuffled!
-      const currentIndex = (state.currentQueueIndex >= 0 && state.currentQueueIndex < state.playQueue.length)
-        ? state.currentQueueIndex
-        : -1;
+      // Base pool of all songs from the playlist / initial queue
+      const baseSongs = (fullPlaylistSongs && fullPlaylistSongs.length >= (state.unshuffledQueue ? state.unshuffledQueue.length : 0))
+        ? fullPlaylistSongs
+        : (state.unshuffledQueue && state.unshuffledQueue.length > 0 ? state.unshuffledQueue : state.playQueue);
 
-      if (currentIndex === -1) {
-        // No track currently active: shuffle entire queue
-        const allTracks = [...state.playQueue];
-        for (let i = allTracks.length - 1; i > 0; i--) {
+      if (!state.unshuffledQueue || state.unshuffledQueue.length < baseSongs.length) {
+        state.unshuffledQueue = assignQueueUids(baseSongs).map(s => ({ ...s }));
+      }
+
+      const currentSong = state.currentSong || (state.currentQueueIndex >= 0 ? state.playQueue[state.currentQueueIndex] : null);
+      const currentContextKey = state.currentPlaylistId || 'custom_queue';
+
+      // 2. Check if a valid cached shuffled playlist exists to prevent duplicate re-rolls when toggling
+      let restoredFromCache = false;
+      if (state._cachedShuffledPlaylist &&
+          state._cachedShuffledPlaylist.contextKey === currentContextKey &&
+          Array.isArray(state._cachedShuffledPlaylist.queue) &&
+          state._cachedShuffledPlaylist.queue.length === baseSongs.length) {
+        const cachedQueue = state._cachedShuffledPlaylist.queue;
+        let matchIdx = -1;
+        if (currentSong) {
+          matchIdx = cachedQueue.findIndex(s =>
+            (currentSong._queueUid && s._queueUid === currentSong._queueUid) ||
+            (currentSong.id && s.id === currentSong.id) ||
+            (currentSong.title && s.title === currentSong.title && s.artist === currentSong.artist)
+          );
+        }
+        if (matchIdx !== -1) {
+          state.playQueue = cachedQueue.map(s => ({ ...s }));
+          state.currentQueueIndex = matchIdx;
+          restoredFromCache = true;
+        }
+      }
+
+      // 3. If not restored from cache, create a fresh shuffle of the FULL playlist
+      if (!restoredFromCache) {
+        let activeSongIdx = -1;
+        if (currentSong) {
+          activeSongIdx = baseSongs.findIndex(s =>
+            (currentSong._queueUid && s._queueUid === currentSong._queueUid) ||
+            (currentSong.id && s.id === currentSong.id) ||
+            (currentSong.title && s.title === currentSong.title && s.artist === currentSong.artist)
+          );
+        }
+
+        let activeSong = null;
+        let otherSongs = [];
+
+        if (activeSongIdx !== -1) {
+          activeSong = { ...baseSongs[activeSongIdx] };
+          otherSongs = baseSongs.filter((_, idx) => idx !== activeSongIdx).map(s => ({ ...s }));
+        } else if (currentSong) {
+          activeSong = { ...currentSong };
+          otherSongs = baseSongs.filter(s =>
+            !(s.id && s.id === currentSong.id) &&
+            !(s.title && s.title === currentSong.title && s.artist === currentSong.artist)
+          ).map(s => ({ ...s }));
+        } else {
+          otherSongs = baseSongs.map(s => ({ ...s }));
+        }
+
+        // Fisher-Yates shuffle on otherSongs
+        for (let i = otherSongs.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
-          [allTracks[i], allTracks[j]] = [allTracks[j], allTracks[i]];
+          [otherSongs[i], otherSongs[j]] = [otherSongs[j], otherSongs[i]];
         }
-        state.playQueue = allTracks;
-      } else {
-        const pastAndCurrent = state.playQueue.slice(0, currentIndex + 1);
-        const futureTracks = state.playQueue.slice(currentIndex + 1);
 
-        if (futureTracks.length > 1) {
-          // Fisher-Yates shuffle on upcoming tracks
-          for (let i = futureTracks.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [futureTracks[i], futureTracks[j]] = [futureTracks[j], futureTracks[i]];
-          }
+        if (activeSong) {
+          state.playQueue = [activeSong, ...otherSongs];
+          state.currentQueueIndex = 0;
+        } else {
+          state.playQueue = otherSongs;
+          state.currentQueueIndex = state.playQueue.length > 0 ? 0 : -1;
         }
-        state.playQueue = [...pastAndCurrent, ...futureTracks];
+
+        // Cache the newly shuffled queue for this playlist context
+        state._cachedShuffledPlaylist = {
+          contextKey: currentContextKey,
+          queue: state.playQueue.map(s => ({ ...s }))
+        };
       }
     }
 
@@ -6077,6 +6380,7 @@ function setShuffleState(enabled, showFeedback = true) {
   } else {
     // DISABLING SHUFFLE:
     // Restore the queue back to how it was before shuffle was turned on!
+    // We intentionally PRESERVE state._cachedShuffledPlaylist so flicking back to ON reuses it!
     if (state.unshuffledQueue && state.unshuffledQueue.length > 0) {
       const currentSong = state.currentSong;
       let targetSong = currentSong;
@@ -6136,8 +6440,12 @@ function setPlayQueueFromList(songs, startIndex = 0) {
   if (!songs || songs.length === 0) {
     state.playQueue = [];
     state.unshuffledQueue = [];
+    state._cachedShuffledPlaylist = null;
     return { song: null, index: -1 };
   }
+
+  // User manually clicked/selected a track from a playlist or list -> clear cached shuffle so randomness updates!
+  state._cachedShuffledPlaylist = null;
 
   const rawList = assignQueueUids(songs);
   state.unshuffledQueue = rawList.map(s => ({ ...s }));
@@ -6155,6 +6463,10 @@ function setPlayQueueFromList(songs, startIndex = 0) {
       [otherSongs[i], otherSongs[j]] = [otherSongs[j], otherSongs[i]];
     }
     state.playQueue = [startSong, ...otherSongs];
+    state._cachedShuffledPlaylist = {
+      contextKey: state.currentPlaylistId || 'custom_queue',
+      queue: state.playQueue.map(s => ({ ...s }))
+    };
     return { song: startSong, index: 0 };
   } else {
     state.playQueue = rawList;
@@ -6474,21 +6786,14 @@ function playYouTubeIFrameFallback(videoId, startTime = 0) {
   }
 }
 
-function playPreviewTrack(previewUrl) {
-  state.currentPlaybackType = 'audio';
-  AetherAudioEngine.init();
-  const audio = (AetherAudioEngine.initialized && AetherAudioEngine.audioElement) ? AetherAudioEngine.audioElement : new Audio();
-  activeAudio = audio;
-  audio.src = previewUrl;
-  audio.onended = () => {
-    playNext(true);
-  };
-  audio.play().then(() => {
-    state.isPlaying = true;
-    updatePlayButtonUI(true);
-    startProgressTimer('audio');
-    applyVolume();
-  }).catch(e => console.warn('[AudioEngine] Preview play error:', e));
+function playPreviewTrack(previewUrl, trackMeta = null) {
+  if (window.AetherPreviewController) {
+    AetherPreviewController.playPreview(previewUrl, trackMeta);
+  } else {
+    const audio = new Audio();
+    audio.src = previewUrl;
+    audio.play().catch(e => console.warn('[Preview] Play error:', e));
+  }
 }
 
 async function preloadNextTrackInQueue(currentIndex) {
@@ -6601,6 +6906,9 @@ async function playProxyFallback(song) {
 }
 
 function stopActivePlayback() {
+  if (window.AetherPreviewController) {
+    AetherPreviewController.stopPreview();
+  }
   if (progressInterval) {
     clearInterval(progressInterval);
     progressInterval = null;
@@ -6651,9 +6959,20 @@ function togglePlayPause() {
     // User explicitly paused
     state.isPlaying = false;
     state.isUserPaused = true;
+    if (window.AetherPlaybackStateMachine) {
+      AetherPlaybackStateMachine.transition(PlaybackState.PAUSED);
+    }
 
     if (activeAudio) {
       try { activeAudio.pause(); } catch (e) {}
+    }
+    if (window.AetherAudioEngine && AetherAudioEngine.initialized) {
+      if (AetherAudioEngine.deckA && AetherAudioEngine.deckA.audio) {
+        try { AetherAudioEngine.deckA.audio.pause(); } catch (e) {}
+      }
+      if (AetherAudioEngine.deckB && AetherAudioEngine.deckB.audio) {
+        try { AetherAudioEngine.deckB.audio.pause(); } catch (e) {}
+      }
     }
     if (ytPlayer && typeof ytPlayer.pauseVideo === 'function') {
       try { ytPlayer.pauseVideo(); } catch (e) {}
@@ -6673,6 +6992,9 @@ function togglePlayPause() {
     // User explicitly played
     state.isPlaying = true;
     state.isUserPaused = false;
+    if (window.AetherPlaybackStateMachine) {
+      AetherPlaybackStateMachine.transition(PlaybackState.PLAYING);
+    }
 
     if (window.AetherAudioEngine && AetherAudioEngine.ctx && AetherAudioEngine.ctx.state === 'suspended') {
       AetherAudioEngine.ctx.resume().catch(() => {});
@@ -6680,6 +7002,12 @@ function togglePlayPause() {
 
     if ((state.currentPlaybackType === 'offline' || state.currentPlaybackType === 'audio') && activeAudio) {
       activeAudio.play().catch(e => console.warn("Audio resume error:", e));
+      if (state.isExecutingTransition && window.AetherAudioEngine) {
+        const inDeck = AetherAudioEngine.getInactiveDeck();
+        if (inDeck && inDeck.audio && inDeck.audio.src) {
+          inDeck.audio.play().catch(() => {});
+        }
+      }
     } else if (ytPlayer && typeof ytPlayer.playVideo === 'function') {
       try { ytPlayer.playVideo(); } catch (e) {}
     } else if (activeAudio) {
@@ -6757,6 +7085,10 @@ function playNext(forceAdvance = false) {
           [reshuffled[i], reshuffled[j]] = [reshuffled[j], reshuffled[i]];
         }
         state.playQueue = reshuffled;
+        state._cachedShuffledPlaylist = {
+          contextKey: state.currentPlaylistId || 'custom_queue',
+          queue: state.playQueue.map(s => ({ ...s }))
+        };
         nextIndex = 0;
         renderQueueUI();
       } else {
@@ -6872,13 +7204,12 @@ let smoothProgressRaf = null;
 let lastRenderedSec = -1;
 
 function seekToPercentage(pct) {
-  if (state.djTransitionEnabled && state.duration > 20) {
-    const maxAllowedPct = (state.duration - 15) / state.duration;
-    if (pct > maxAllowedPct) {
-      pct = maxAllowedPct;
-      if (typeof showToast === 'function') {
-        showToast('DJ Transition Zone: Locked for smooth mix');
-      }
+  // If user seeks while a DJ transition is active, abort the crossfade cleanly
+  if (state.isExecutingTransition) {
+    state.isExecutingTransition = false;
+    state.isTransitioning = false;
+    if (window.AetherAudioEngine) {
+      AetherAudioEngine.cancelCrossfade();
     }
   }
 
@@ -7109,8 +7440,13 @@ async function triggerAutomatedQueueTransition(nextSong, transConfig) {
   state.isTransitioning = true;
   state.transitionStartTime = Date.now();
 
-  const dur = Math.max(2, transConfig.durationSeconds || 16);
-  const curve = transConfig.curveType || 'bass_swap';
+  let dur = (transConfig && transConfig.durationSeconds !== undefined) ? transConfig.durationSeconds : 12;
+  const curve = (transConfig && transConfig.curveType) || 'bass_swap';
+
+  // If track is short, clamp transition duration to 35% of track duration so it never cuts into the middle of the song
+  if (state.duration > 0 && dur > state.duration * 0.35) {
+    dur = Math.max(0, Math.floor(state.duration * 0.35));
+  }
 
   console.log(`[DJ Engine] Triggering automated transition into "${nextSong.title}" (${transConfig.bars || 8} bars, ${dur}s, ${curve})`);
   showToast(`DJ Transition: ${nextSong.title}`);
@@ -7121,7 +7457,23 @@ async function triggerAutomatedQueueTransition(nextSong, transConfig) {
   if (isOffline) {
     incomingSrc = `/api/offline/stream?id=${encodeURIComponent(nextSong.id)}`;
   } else {
-    const videoId = nextSong._preResolvedYtId || nextSong.id;
+    let videoId = nextSong._preResolvedYtId;
+    if (!videoId && (nextSong.platform === 'spotify' || nextSong.platform === 'soundcloud' || (nextSong.id && nextSong.id.length > 15))) {
+      try {
+        const q = `${nextSong.title} ${nextSong.artist || ''}`.trim();
+        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&platform=youtube`);
+        if (res.ok) {
+          const results = await res.json();
+          if (results && results.length > 0) {
+            nextSong._preResolvedYtId = results[0].id;
+            videoId = results[0].id;
+          }
+        }
+      } catch (e) {}
+    }
+    if (!videoId) {
+      videoId = nextSong.id;
+    }
     incomingSrc = `/api/stream/proxy?id=${encodeURIComponent(videoId)}`;
   }
 
@@ -7181,10 +7533,13 @@ async function triggerAutomatedQueueTransition(nextSong, transConfig) {
   }
 
   if (!playSuccess) {
-    console.warn('[DJ Engine] Incoming track could not start on inactive deck, falling back to playNext');
+    console.warn('[DJ Engine] Incoming track could not start on inactive deck, skipping forward');
     state.isExecutingTransition = false;
     state.isTransitioning = false;
-    playNext();
+    if (window.AetherAudioEngine) {
+      AetherAudioEngine.cancelCrossfade();
+    }
+    playNext(true);
     return;
   }
 
@@ -7302,14 +7657,23 @@ function startProgressTimer(platform) {
       const nextSong = state.playQueue[state.currentQueueIndex + 1];
       const transKey = `${state.currentSong.id}_to_${nextSong.id}`;
       const savedTrans = state.trackTransitionsCache[transKey] || state.trackTransitionsCache[`${state.currentSong.id}_default`] || state.djTransitionSettings;
-      const transSecs = (savedTrans && savedTrans.durationSeconds) ? savedTrans.durationSeconds : 16;
+      let transSecs = (savedTrans && savedTrans.durationSeconds !== undefined) ? savedTrans.durationSeconds : 12;
+      if (state.duration > 0 && transSecs > state.duration * 0.35) {
+        transSecs = Math.max(0, Math.floor(state.duration * 0.35));
+      }
+      const triggerPoint = Math.max(0, state.duration - (transSecs > 0 ? transSecs : 0.8));
 
-      if (currentSec >= state.duration - transSecs && currentSec < state.duration - 0.5) {
-        if (state.currentPlaybackType === 'audio' || state.currentPlaybackType === 'offline' || state.currentPlaybackType === 'preview') {
-          triggerAutomatedQueueTransition(nextSong, savedTrans);
+      if (currentSec >= triggerPoint && currentSec < state.duration - 0.2) {
+        if (state.currentPlaybackType === 'audio' || state.currentPlaybackType === 'offline') {
+          triggerAutomatedQueueTransition(nextSong, { ...savedTrans, durationSeconds: transSecs });
           return;
         }
       }
+    }
+
+    // Pre-fetch queue recommendations before queue runs dry (< 4 upcoming songs)
+    if (state.autoplayEnabled && !state.isFetchingMoreQueue && state.playQueue && state.currentQueueIndex >= state.playQueue.length - 4) {
+      extendStationQueue(false);
     }
 
     // Robust track-end detector (active whether DJ transition is ON or OFF):
@@ -7987,16 +8351,36 @@ async function fetchStationVibesForSong(seedSong, options = {}) {
 
 async function extendStationQueue(playImmediately = false) {
   if (state.isFetchingMoreQueue) return;
-  const seed = state.stationAnchor || state.currentSong;
-  if (!seed) return;
+
+  // Dynamic Sliding Window Seeding: use recent tracks so the recommendation pool evolves with the session
+  const candidateSeeds = [
+    state.currentSong,
+    ...(state.recentPlayHistory || []).slice(-5).reverse(),
+    state.stationAnchor
+  ].filter(Boolean);
+
+  if (candidateSeeds.length === 0) return;
+  const seed = candidateSeeds[0];
 
   state.isFetchingMoreQueue = true;
   try {
-    const excludeIds = (state.playQueue || []).map(s => s.id).filter(Boolean).slice(-50).join(',');
+    const excludeIds = (state.playQueue || []).map(s => s.id).filter(Boolean).slice(-40).join(',');
     const url = `/api/recommendations?title=${encodeURIComponent(seed.title)}&artist=${encodeURIComponent(seed.artist || '')}&platform=${seed.platform || 'youtube'}&track_id=${seed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error("Extend queue request failed");
-    const data = await res.json();
+    let data = await res.json();
+
+    // If initial seed returned empty (pool exhausted for this seed), try next candidate seed from sliding window
+    if ((!Array.isArray(data) || data.length === 0) && candidateSeeds.length > 1) {
+      const fallbackSeed = candidateSeeds[1];
+      try {
+        const fallbackUrl = `/api/recommendations?title=${encodeURIComponent(fallbackSeed.title)}&artist=${encodeURIComponent(fallbackSeed.artist || '')}&platform=${fallbackSeed.platform || 'youtube'}&track_id=${fallbackSeed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}`;
+        const fbRes = await fetch(fallbackUrl);
+        if (fbRes.ok) {
+          data = await fbRes.json();
+        }
+      } catch (e) {}
+    }
 
     if (Array.isArray(data) && data.length > 0) {
       const filtered = data.filter(track => {
@@ -8006,6 +8390,8 @@ async function extendStationQueue(playImmediately = false) {
       });
 
       if (filtered.length > 0) {
+        // Evolve anchor with listener session
+        state.stationAnchor = filtered[filtered.length - 1];
         const tagged = assignQueueUids(filtered);
         const insertIndex = state.playQueue.length;
         tagged.forEach(track => {
@@ -8823,6 +9209,10 @@ async function fetchArtistProfileDetails(artistName, platform, artistId) {
 // --- LISTEN HISTORY LOGGING ---
 function logPlayHistory(song) {
   if (!song || !song.id) return;
+  if (!state.recentPlayHistory) state.recentPlayHistory = [];
+  state.recentPlayHistory.push({ ...song });
+  if (state.recentPlayHistory.length > 20) state.recentPlayHistory.shift();
+
   fetch('/api/history', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -9364,6 +9754,123 @@ function setupOfflineEventListeners() {
     });
   }
 
+  // YouTube Download & Cache Cookies Management
+  async function refreshCookieStatus() {
+    try {
+      const res = await fetch('/api/youtube/cookies');
+      if (res.ok) {
+        const data = await res.json();
+        const badge = document.getElementById('cookiesStatusBadge');
+        const clearBtn = document.getElementById('btnClearCookies');
+        if (badge) {
+          if (data.hasCookies) {
+            const kb = Math.max(1, Math.round((data.size || 0) / 1024));
+            badge.textContent = `✓ Configured (${kb} KB)`;
+            badge.style.background = 'rgba(16, 185, 129, 0.2)';
+            badge.style.color = '#34d399';
+            badge.style.border = '1px solid rgba(16, 185, 129, 0.3)';
+            if (clearBtn) clearBtn.style.display = 'inline-flex';
+          } else {
+            badge.textContent = 'Not Configured';
+            badge.style.background = 'rgba(255, 255, 255, 0.1)';
+            badge.style.color = 'var(--text-secondary)';
+            badge.style.border = 'none';
+            if (clearBtn) clearBtn.style.display = 'none';
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to fetch cookie status:', e);
+    }
+  }
+
+  const btnUploadCookies = document.getElementById('btnUploadCookies');
+  const inputCookiesFile = document.getElementById('inputCookiesFile');
+  if (btnUploadCookies && inputCookiesFile) {
+    btnUploadCookies.addEventListener('click', () => {
+      inputCookiesFile.click();
+    });
+
+    inputCookiesFile.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        if (!text || !text.trim()) {
+          showToast('Selected file is empty');
+          return;
+        }
+        const res = await fetch('/api/youtube/cookies', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: text })
+        });
+        const result = await res.json();
+        if (result.success) {
+          showToast('YouTube cookies imported successfully!');
+          refreshCookieStatus();
+        } else {
+          showToast(`Failed to save cookies: ${result.error || 'Unknown error'}`);
+        }
+      } catch (err) {
+        showToast('Error reading cookies file');
+      } finally {
+        inputCookiesFile.value = '';
+      }
+    });
+  }
+
+  const btnPasteCookies = document.getElementById('btnPasteCookies');
+  if (btnPasteCookies) {
+    btnPasteCookies.addEventListener('click', async () => {
+      const pasted = await showPromptModal(
+        'Paste YouTube Cookies',
+        'Paste the text contents of your exported Netscape cookies.txt file:'
+      );
+      if (!pasted || !pasted.trim()) return;
+      try {
+        const res = await fetch('/api/youtube/cookies', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: pasted })
+        });
+        const result = await res.json();
+        if (result.success) {
+          showToast('YouTube cookies saved!');
+          refreshCookieStatus();
+        } else {
+          showToast(`Error saving cookies: ${result.error || 'Failed'}`);
+        }
+      } catch (err) {
+        showToast('Failed to save cookies');
+      }
+    });
+  }
+
+  const btnClearCookies = document.getElementById('btnClearCookies');
+  if (btnClearCookies) {
+    btnClearCookies.addEventListener('click', async () => {
+      const confirmed = await showConfirmModal(
+        'Remove YouTube Cookies?',
+        'Do you want to delete the stored YouTube cookies.txt file?'
+      );
+      if (confirmed) {
+        try {
+          const res = await fetch('/api/youtube/cookies/delete', { method: 'POST' });
+          const result = await res.json();
+          if (result.success) {
+            showToast('Cookies removed');
+            refreshCookieStatus();
+          }
+        } catch (err) {
+          showToast('Failed to remove cookies');
+        }
+      }
+    });
+  }
+
+  refreshCookieStatus();
+
   // First-run welcome modal actions
   const btnEnableModal = document.getElementById('btnSmartCacheEnable');
   if (btnEnableModal) {
@@ -9584,6 +10091,11 @@ async function cacheStreamTrack(song) {
         state.downloadedTrackIds.add(song.id);
         updateOfflineUIBadges();
         refreshOfflineStatsSilently();
+      } else if (result.isBotChallenge) {
+        if (Date.now() - (window._lastBotToastTime || 0) > 20 * 60 * 1000) {
+          window._lastBotToastTime = Date.now();
+          showToast("Smart Cache paused: YouTube bot check detected. Add cookies.txt in Settings to resume.");
+        }
       }
     }
   } catch (e) {
@@ -9624,7 +10136,11 @@ async function downloadSingleTrack(song) {
       updateOfflineUIBadges();
       refreshOfflineStatsSilently();
     } else {
-      showToast(`Download failed: ${result.error || 'Unknown error'}`);
+      if (result.isBotChallenge) {
+        showToast(`YouTube blocked download (bot check). Add cookies.txt in Settings.`);
+      } else {
+        showToast(`Download failed: ${result.error || 'Unknown error'}`);
+      }
     }
   } catch (e) {
     showToast(`Download failed: ${e.message}`);
@@ -9724,6 +10240,7 @@ async function downloadCurrentPlaylist() {
   const total = pl.songs.length;
   let downloadedCount = 0;
   let failCount = 0;
+  let hadBotChallenge = false;
 
   renderProfileDownloadBanner(true, pl.name, 0, total, 'Starting...');
 
@@ -9749,6 +10266,10 @@ async function downloadCurrentPlaylist() {
         downloadedCount++;
       } else {
         failCount++;
+        if (result.isBotChallenge && !hadBotChallenge) {
+          hadBotChallenge = true;
+          showToast(`YouTube requires cookies (bot check). Add cookies.txt in Settings.`);
+        }
       }
     } catch (e) {
       if (e.name === 'AbortError' || state.cancelPlaylistDownload) {

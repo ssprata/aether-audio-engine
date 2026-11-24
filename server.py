@@ -93,6 +93,7 @@ if IS_ANDROID:
     WEEKLY_PLAYS_FILE = os.path.join(android_files_dir, 'weekly_plays.json')
     WEEKLY_RANKING_FILE = os.path.join(android_files_dir, 'weekly_ranking_cache.json')
     QUEUE_SESSION_FILE = os.path.join(android_files_dir, 'queue_session.json')
+    COOKIES_FILE = os.path.join(android_files_dir, 'cookies.txt')
 else:
     CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
     BACKUP_FILE = os.path.join(DATA_DIR, 'playlists_backup.json')
@@ -102,6 +103,16 @@ else:
     WEEKLY_PLAYS_FILE = os.path.join(DATA_DIR, 'weekly_plays.json')
     WEEKLY_RANKING_FILE = os.path.join(DATA_DIR, 'weekly_ranking_cache.json')
     QUEUE_SESSION_FILE = os.path.join(DATA_DIR, 'queue_session.json')
+    COOKIES_FILE = os.path.join(DATA_DIR, 'cookies.txt')
+
+def get_cookies_filepath():
+    """Return path to active cookies.txt if present in DATA_DIR or BUNDLE_DIR."""
+    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+        return COOKIES_FILE
+    bundle_cookies = os.path.join(BUNDLE_DIR, 'cookies.txt')
+    if os.path.exists(bundle_cookies) and os.path.getsize(bundle_cookies) > 0:
+        return bundle_cookies
+    return COOKIES_FILE
 
 OFFLINE_INDEX_FILE = os.path.join(DOWNLOADS_DIR, 'offline_index.json')
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
@@ -474,11 +485,16 @@ def is_vibe_polluted(title, seed_title='', seed_artist=''):
 
     return False
 
+# Normalize string for robust title/artist deduplication
+def normalize_track_key(title, artist):
+    t = re.sub(r'[^\w\s]', '', (title or '').lower()).strip()
+    a = re.sub(r'[^\w\s]', '', (artist or '').lower()).strip()
+    return f"{t}::{a}"
+
 # Get related tracks from YouTube Music algorithmic radio (same vibe, no duplicates/slowed/reverb)
 def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist='', limit=15, exclude_ids=None):
     try:
         # Invoking radio=True triggers YouTube Music's machine-learned song radio algorithm
-        # We fetch up to 50 candidates so we can strictly filter out all junk, duplicates, and already-played tracks
         playlist = ytmusic.get_watch_playlist(videoId=video_id, radio=True, limit=50)
         tracks = playlist.get('tracks', [])
         
@@ -489,64 +505,105 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
         related = []
         artist_counts = {}
         seen_ids = {video_id}
+        seen_keys = set()
+        if seed_title and seed_artist:
+            seen_keys.add(normalize_track_key(seed_title, seed_artist))
+
         if exclude_ids:
             if isinstance(exclude_ids, str):
                 seen_ids.update(x.strip() for x in exclude_ids.split(',') if x.strip())
             elif isinstance(exclude_ids, (list, set)):
                 seen_ids.update(exclude_ids)
         
-        for item in tracks:
-            item_id = item.get('videoId')
-            if not item_id or item_id in seen_ids:
-                continue
-            seen_ids.add(item_id)
-            
-            raw_title = item.get('title', 'Unknown Track')
-            
-            # Filter out slowed/reverb, speedups, memes, and duplicate song titles
-            if is_vibe_polluted(raw_title, seed_title=seed_title, seed_artist=seed_artist):
-                continue
-                
-            artists = item.get('artists', [])
-            artist_name = ", ".join([a.get('name', 'Unknown Artist') for a in artists]) if artists else item.get('author', 'Unknown Artist')
-            
-            # Artist diversity cap: max 1 other song by the seed artist, max 2 by any other artist
-            main_artist = artists[0].get('name', '').lower() if artists else artist_name.lower()
-            if seed_artist and main_artist == seed_artist.lower():
-                if artist_counts.get(main_artist, 0) >= 1:
+        def process_candidate_list(cand_list):
+            for item in cand_list:
+                item_id = item.get('videoId')
+                if not item_id or item_id in seen_ids:
                     continue
-            if artist_counts.get(main_artist, 0) >= 2:
-                continue
-            artist_counts[main_artist] = artist_counts.get(main_artist, 0) + 1
-            
-            duration = item.get('length', '3:00')
-            
-            thumbnail = ''
-            thumbnails = item.get('thumbnail', [])
-            if isinstance(thumbnails, list) and thumbnails:
-                thumbnail = thumbnails[-1].get('url', '')
-            elif isinstance(thumbnails, dict):
-                thumbnail = thumbnails.get('url', '')
+                seen_ids.add(item_id)
                 
-            clean_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', raw_title, flags=re.I).strip()
-            clean_title = re.sub(r'\s*-\s*topic\s*$', '', clean_title, flags=re.I).strip()
-            
-            track_data = {
-                'id': item_id,
-                'title': clean_title or raw_title,
-                'artist': artist_name,
-                'duration': duration,
-                'thumbnail': thumbnail,
-                'url': f"https://music.youtube.com/watch?v={item_id}",
-                'platform': platform if platform in ('youtube', 'spotify') else 'youtube'
-            }
-            if platform == 'spotify':
-                track_data['isFallback'] = True
+                raw_title = item.get('title', 'Unknown Track')
+                if is_vibe_polluted(raw_title, seed_title=seed_title, seed_artist=seed_artist):
+                    continue
+                    
+                artists = item.get('artists', [])
+                artist_name = ", ".join([a.get('name', 'Unknown Artist') for a in artists]) if artists else item.get('author', 'Unknown Artist')
                 
-            related.append(track_data)
-            if len(related) >= limit:
-                break
+                track_key = normalize_track_key(raw_title, artist_name)
+                if track_key in seen_keys:
+                    continue
+                seen_keys.add(track_key)
+
+                # Artist diversity cap: max 1 other song by the seed artist, max 2 by any other artist
+                main_artist = artists[0].get('name', '').lower() if artists else artist_name.lower()
+                if seed_artist and main_artist == seed_artist.lower():
+                    if artist_counts.get(main_artist, 0) >= 1:
+                        continue
+                if artist_counts.get(main_artist, 0) >= 2:
+                    continue
+                artist_counts[main_artist] = artist_counts.get(main_artist, 0) + 1
                 
+                duration = item.get('length', '3:00')
+                thumbnail = ''
+                thumbnails = item.get('thumbnail', [])
+                if isinstance(thumbnails, list) and thumbnails:
+                    thumbnail = thumbnails[-1].get('url', '')
+                elif isinstance(thumbnails, dict):
+                    thumbnail = thumbnails.get('url', '')
+                    
+                clean_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', raw_title, flags=re.I).strip()
+                clean_title = re.sub(r'\s*-\s*topic\s*$', '', clean_title, flags=re.I).strip()
+                
+                track_data = {
+                    'id': item_id,
+                    'title': clean_title or raw_title,
+                    'artist': artist_name,
+                    'duration': duration,
+                    'thumbnail': thumbnail,
+                    'url': f"https://music.youtube.com/watch?v={item_id}",
+                    'platform': platform if platform in ('youtube', 'spotify') else 'youtube'
+                }
+                if platform == 'spotify':
+                    track_data['isFallback'] = True
+                    
+                related.append(track_data)
+                if len(related) >= limit:
+                    break
+
+        process_candidate_list(tracks)
+
+        # 2-hop exploration if candidate pool runs low
+        if len(related) < limit and tracks:
+            secondary_seeds = [t.get('videoId') for t in tracks if t.get('videoId') and t.get('videoId') not in seen_ids][:2]
+            for hop_id in secondary_seeds:
+                if len(related) >= limit:
+                    break
+                try:
+                    hop_pl = ytmusic.get_watch_playlist(videoId=hop_id, radio=True, limit=25)
+                    hop_tracks = hop_pl.get('tracks', [])
+                    process_candidate_list(hop_tracks)
+                except Exception:
+                    pass
+
+        # 3-hop exploration via artist/genre discovery search if still low
+        if len(related) < limit and seed_artist:
+            try:
+                search_cands = ytmusic.search(f"{seed_artist} similar songs", filter="songs", limit=15)
+                formatted_cands = []
+                for sc in search_cands:
+                    formatted_cands.append({
+                        'videoId': sc.get('videoId'),
+                        'title': sc.get('title'),
+                        'artists': sc.get('artists', []),
+                        'author': ", ".join([a.get('name', '') for a in sc.get('artists', [])]),
+                        'length': sc.get('duration', '3:00'),
+                        'thumbnail': sc.get('thumbnails', [{}])[-1].get('url', '') if sc.get('thumbnails') else ''
+                    })
+                process_candidate_list(formatted_cands)
+            except Exception:
+                pass
+
+        print(f"[Recommendations] Generated {len(related)} tracks for '{seed_title}' by '{seed_artist}' (seen pool filtered: {len(seen_ids)})")
         return related
     except Exception as e:
         print(f"Error fetching related vibe tracks for video {video_id}: {e}")
@@ -592,49 +649,198 @@ def search_youtube(query, limit=20):
         print("YouTube Music search error:", e)
         return []
 
-# Search Spotify
-def search_spotify(query):
+# Search iTunes catalog for metadata, previews, and high-resolution artwork (free, no auth required)
+def search_itunes_catalog(query, limit=20):
+    try:
+        encoded = urllib.parse.quote(query)
+        url = f"https://itunes.apple.com/search?term={encoded}&entity=song&limit={limit}"
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+        with urllib.request.urlopen(req, timeout=7) as res:
+            data = json.loads(res.read().decode('utf-8'))
+        tracks = []
+        for item in data.get('results', []):
+            track_name = item.get('trackName')
+            artist_name = item.get('artistName', 'Unknown Artist')
+            duration_ms = item.get('trackTimeMillis', 180000)
+            artwork = item.get('artworkUrl100', '').replace('100x100bb', '600x600bb')
+            preview = item.get('previewUrl')
+            tracks.append({
+                'id': f"itunes_{item.get('trackId')}",
+                'title': track_name,
+                'artist': artist_name,
+                'duration': format_duration_ms(duration_ms),
+                'thumbnail': artwork or 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=200&auto=format&fit=crop',
+                'url': item.get('trackViewUrl', ''),
+                'platform': 'spotify',
+                'previewUrl': preview,
+                'albumName': item.get('collectionName', ''),
+                'isFallback': True
+            })
+        return tracks
+    except Exception as e:
+        print(f"[search_itunes_catalog error] {e}")
+        return []
+
+# Persistent manual track match overrides cache
+TRACK_MATCH_OVERRIDES_FILE = os.path.join(DATA_DIR if 'DATA_DIR' in globals() else '.', 'track_matches.json')
+
+def load_track_match_overrides():
+    try:
+        if os.path.exists(TRACK_MATCH_OVERRIDES_FILE):
+            with open(TRACK_MATCH_OVERRIDES_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def save_track_match_override(target_id, matched_yt_id):
+    try:
+        overrides = load_track_match_overrides()
+        overrides[target_id] = matched_yt_id
+        with open(TRACK_MATCH_OVERRIDES_FILE, 'w', encoding='utf-8') as f:
+            json.dump(overrides, f, indent=2)
+        return True
+    except Exception as e:
+        print(f"[save_track_match_override error] {e}")
+        return False
+
+def parse_duration_seconds(dur_str):
+    if not dur_str:
+        return 180
+    parts = str(dur_str).split(':')
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        elif len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except (ValueError, TypeError):
+        pass
+    return 180
+
+def match_track_to_youtube(title, artist, target_duration_sec=None):
+    """
+    Intelligent track matcher: calculates confidence score based on title/artist similarity,
+    duration tolerance (+/- 12s), cover/remix/live penalties, and official audio bonuses.
+    Returns (matched_song_dict, confidence_score).
+    """
+    if not title:
+        return None, 0.0
+
+    import difflib
+
+    # 1. Check persistent overrides cache
+    clean_target_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', title, flags=re.I).strip()
+    norm_target_title = re.sub(r'[^\w\s]', '', clean_target_title.lower()).strip()
+    norm_target_artist = re.sub(r'[^\w\s]', '', (artist or '').lower()).strip()
+
+    # Query YouTube search
+    query = f"{clean_target_title} {artist or ''}".strip()
+    candidates = search_youtube(query, limit=10)
+    if not candidates:
+        return None, 0.0
+
+    best_match = None
+    best_score = -999.0
+
+    penalty_keywords = ['cover', 'live', 'concert', 'karaoke', 'instrumental', 'slowed', 'reverb', 'speed up', 'nightcore', 'reaction', 'tutorial']
+
+    for cand in candidates:
+        cand_title = cand.get('title', '')
+        cand_artist = cand.get('artist', '')
+        cand_dur_sec = parse_duration_seconds(cand.get('duration', '3:00'))
+
+        clean_cand_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', cand_title, flags=re.I).strip()
+        clean_cand_title = re.sub(r'\s*-\s*topic\s*$', '', clean_cand_title, flags=re.I).strip()
+        norm_cand_title = re.sub(r'[^\w\s]', '', clean_cand_title.lower()).strip()
+        norm_cand_artist = re.sub(r'[^\w\s]', '', cand_artist.lower()).strip()
+
+        # String similarity
+        title_ratio = difflib.SequenceMatcher(None, norm_target_title, norm_cand_title).ratio()
+        artist_ratio = difflib.SequenceMatcher(None, norm_target_artist, norm_cand_artist).ratio() if norm_target_artist else 0.8
+
+        score = (title_ratio * 0.50) + (artist_ratio * 0.25)
+
+        # Duration tolerance check
+        if target_duration_sec and target_duration_sec > 0:
+            diff = abs(cand_dur_sec - target_duration_sec)
+            if diff <= 4:
+                score += 0.20
+            elif diff <= 12:
+                score += 0.10
+            elif diff <= 25:
+                score += 0.0
+            elif diff <= 60:
+                score -= 0.25
+            else:
+                score -= 0.55
+
+        # Keyword penalties
+        cand_title_lower = cand_title.lower()
+        target_title_lower = title.lower()
+        for kw in penalty_keywords:
+            if kw in cand_title_lower and kw not in target_title_lower:
+                score -= 0.25
+
+        # Bonuses
+        if '- topic' in cand_title_lower or '- topic' in cand_artist.lower():
+            score += 0.12
+        if 'official audio' in cand_title_lower:
+            score += 0.08
+
+        if score > best_score:
+            best_score = score
+            best_match = cand
+
+    confidence = max(0.0, min(1.0, best_score))
+    return best_match, round(confidence, 2)
+
+# Search Spotify (with automatic metadata & catalog fallback for non-Premium accounts)
+def search_spotify(query, limit=20):
     config = read_config()
     client_id = config.get('spotifyClientId')
     client_secret = config.get('spotifyClientSecret')
     token = get_spotify_access_token(client_id, client_secret)
     
-    if not token:
-        # Fallback to YouTube proxy
-        yt_results = search_youtube(query + ' spotify', limit=15)
-        for song in yt_results:
-            song['platform'] = 'spotify'
-            song['isFallback'] = True
-            # Clean title
-            song['title'] = re.sub(r'spotify|official video|lyric video|audio', '', song['title'], flags=re.I).strip()
-        return yt_results
+    if token:
+        try:
+            url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query)}&type=track&limit={limit}"
+            req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
+            with urllib.request.urlopen(req, timeout=6) as res:
+                data = json.loads(res.read().decode('utf-8'))
+                
+            tracks = []
+            for t in data.get('tracks', {}).get('items', []):
+                artists = ", ".join([a['name'] for a in t['artists']])
+                thumbnail = t['album']['images'][0]['url'] if t['album']['images'] else 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=200&auto=format&fit=crop'
+                tracks.append({
+                    'id': t['id'],
+                    'title': t['name'],
+                    'artist': artists,
+                    'duration': format_duration_ms(t['duration_ms']),
+                    'thumbnail': thumbnail,
+                    'url': t['external_urls']['spotify'],
+                    'platform': 'spotify',
+                    'previewUrl': t.get('preview_url'),
+                    'albumId': t.get('album', {}).get('id'),
+                    'albumName': t.get('album', {}).get('name')
+                })
+            if tracks:
+                return tracks
+        except Exception as err:
+            print(f"[Spotify API Search note: {err}] Falling back to iTunes/YouTube Music catalog...")
 
-    try:
-        url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(query)}&type=track&limit=20"
-        req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-        with urllib.request.urlopen(req) as res:
-            data = json.loads(res.read().decode('utf-8'))
-            
-        tracks = []
-        for t in data.get('tracks', {}).get('items', []):
-            artists = ", ".join([a['name'] for a in t['artists']])
-            thumbnail = t['album']['images'][0]['url'] if t['album']['images'] else 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=200&auto=format&fit=crop'
-            tracks.append({
-                'id': t['id'],
-                'title': t['name'],
-                'artist': artists,
-                'duration': format_duration_ms(t['duration_ms']),
-                'thumbnail': thumbnail,
-                'url': t['external_urls']['spotify'],
-                'platform': 'spotify',
-                'previewUrl': t.get('preview_url'),
-                'albumId': t.get('album', {}).get('id'),
-                'albumName': t.get('album', {}).get('name')
-            })
-        return tracks
-    except Exception as err:
-        print("Spotify API search failed:", err)
-        return []
+    # Fallback 1: High-fidelity iTunes Catalog Search (free, no auth required, official artwork & previews)
+    itunes_results = search_itunes_catalog(query, limit=limit)
+    if itunes_results:
+        return itunes_results
+
+    # Fallback 2: YouTube Music search formatted as Spotify metadata
+    yt_results = search_youtube(query + ' spotify', limit=15)
+    for song in yt_results:
+        song['platform'] = 'spotify'
+        song['isFallback'] = True
+        song['title'] = re.sub(r'spotify|official video|lyric video|audio', '', song['title'], flags=re.I).strip()
+    return yt_results
 
 
 # Regex to match URLs
@@ -870,6 +1076,48 @@ def resolve_youtube_mix(playlist_id=None, video_id=None, limit=100):
             if len(tracks) >= limit:
                 break
                 
+        if not tracks:
+            # Fallback to yt-dlp flat extraction for YouTube Mixes
+            try:
+                import yt_dlp
+                target_url = f"https://www.youtube.com/watch?v={video_id}&list={playlist_id}" if video_id else f"https://www.youtube.com/playlist?list={playlist_id}"
+                ydl_opts = {
+                    'extract_flat': True,
+                    'quiet': True,
+                    'no_warnings': True,
+                    'skip_download': True,
+                    'playlistend': limit
+                }
+                cfile = get_cookies_filepath()
+                if os.path.exists(cfile) and os.path.getsize(cfile) > 0:
+                    ydl_opts['cookiefile'] = cfile
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(target_url, download=False)
+                    if info:
+                        entries = info.get('entries', [])
+                        for entry in entries:
+                            if not entry:
+                                continue
+                            entry_id = entry.get('id')
+                            if not entry_id:
+                                continue
+                            dur_sec = entry.get('duration') or 180
+                            tracks.append({
+                                'id': entry_id,
+                                'title': entry.get('title', 'Unknown Track'),
+                                'artist': entry.get('uploader') or entry.get('artist') or 'Unknown Artist',
+                                'duration': format_duration_sec(dur_sec),
+                                'thumbnail': f"https://img.youtube.com/vi/{entry_id}/0.jpg",
+                                'url': f"https://www.youtube.com/watch?v={entry_id}",
+                                'platform': 'youtube'
+                            })
+                            if len(tracks) >= limit:
+                                break
+                        if not mix_title or mix_title == 'None':
+                            mix_title = info.get('title')
+            except Exception as ydl_err:
+                print(f"[resolve_youtube_mix yt-dlp fallback note] {ydl_err}")
+
         mix_title = res.get('title')
         if not mix_title or mix_title == 'None':
             if tracks:
@@ -1099,8 +1347,16 @@ def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
                 'no_warnings': True,
                 'skip_download': True,
                 'noplaylist': True,
-                'extract_flat': False
+                'extract_flat': False,
+                'extractor_args': {
+                    'youtube': {
+                        'player_client': ['android', 'ios', 'web']
+                    }
+                }
             }
+            cfile = get_cookies_filepath()
+            if os.path.exists(cfile) and os.path.getsize(cfile) > 0:
+                ydl_opts['cookiefile'] = cfile
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(f'https://www.youtube.com/watch?v={video_id}', download=False)
                 if info and 'url' in info:
@@ -1485,10 +1741,13 @@ def download_track_offline(song_data, is_cache=False):
         'noplaylist': True,
         'extractor_args': {
             'youtube': {
-                'player_client': ['ios', 'android', 'web']
+                'player_client': ['android', 'ios', 'web']
             }
         }
     }
+    cfile = get_cookies_filepath()
+    if os.path.exists(cfile) and os.path.getsize(cfile) > 0:
+        ydl_opts['cookiefile'] = cfile
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -1536,8 +1795,13 @@ def download_track_offline(song_data, is_cache=False):
 
             return {'success': True, 'track': track_record}
     except Exception as e:
+        err_str = str(e)
+        is_bot_challenge = any(k in err_str.lower() for k in [
+            'sign in to confirm', 'bot', 'confirm you\'re not a bot',
+            'cookies', 'sabr', 'po token', 'http error 429'
+        ])
         print(f"Error downloading track {song_id}:", e)
-        return {'success': False, 'error': str(e)}
+        return {'success': False, 'error': err_str, 'isBotChallenge': is_bot_challenge}
 
 def delete_offline_track(song_id):
     index = read_offline_index()
@@ -1785,6 +2049,22 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             return
 
         # API Endpoints
+        elif path == '/api/youtube/cookies':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            cfile = get_cookies_filepath()
+            has_cookies = os.path.exists(cfile) and os.path.getsize(cfile) > 0
+            size = os.path.getsize(cfile) if has_cookies else 0
+            res = {
+                'hasCookies': has_cookies,
+                'size': size,
+                'path': os.path.basename(cfile) if has_cookies else None
+            }
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
+
         elif path == '/api/settings':
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -1824,6 +2104,19 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
             self.wfile.write(b'{"status": "ok", "app": "AetherPlayer"}')
+            return
+
+        elif path == '/api/track-match':
+            title = query_params.get('title', [''])[0].strip()
+            artist = query_params.get('artist', [''])[0].strip()
+            dur_str = query_params.get('duration', [''])[0].strip()
+            dur_sec = parse_duration_seconds(dur_str)
+            matched, conf = match_track_to_youtube(title, artist, target_duration_sec=dur_sec)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            self.wfile.write(json.dumps({"match": matched, "confidence": conf}).encode('utf-8'))
             return
 
         elif path == '/api/lyrics':
@@ -3000,7 +3293,31 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.send_error(400, "Video ID required")
                 return
 
+            # Check manual override cache
+            overrides = load_track_match_overrides()
+            if video_id in overrides:
+                video_id = overrides[video_id]
+            elif len(video_id) != 11 or video_id.startswith('itunes_'):
+                title = query_params.get('title', [''])[0].strip()
+                artist = query_params.get('artist', [''])[0].strip()
+                dur_str = query_params.get('duration', [''])[0].strip()
+                dur_sec = parse_duration_seconds(dur_str)
+                if title:
+                    matched, conf = match_track_to_youtube(title, artist, target_duration_sec=dur_sec)
+                    if matched and matched.get('id'):
+                        video_id = matched['id']
+
             audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
+            if not audio_url:
+                # Fallback: if initial video_id fails and title/artist are given, try alternative YouTube match
+                title = query_params.get('title', [''])[0].strip()
+                artist = query_params.get('artist', [''])[0].strip()
+                if title:
+                    matched, conf = match_track_to_youtube(title, artist)
+                    if matched and matched.get('id') and matched['id'] != video_id:
+                        video_id = matched['id']
+                        audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
+
             if not audio_url:
                 self.send_error(404, "Audio stream not found")
                 return
@@ -3114,6 +3431,20 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
 
+        if path == '/api/track-match/override':
+            try:
+                data = json.loads(post_data)
+                target_id = data.get('target_id')
+                matched_yt_id = data.get('matched_yt_id')
+                if target_id and matched_yt_id:
+                    save_track_match_override(target_id, matched_yt_id)
+                    self.wfile.write(b'{"success": true}')
+                else:
+                    self.wfile.write(b'{"success": false, "error": "Missing target_id or matched_yt_id"}')
+            except Exception as e:
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode('utf-8'))
+            return
+
         if path == '/api/history':
             try:
                 data = json.loads(post_data)
@@ -3165,6 +3496,32 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(b'{"success": true, "message": "Settings saved"}')
             except Exception as e:
                 self.wfile.write(f'{{"success": false, "error": "{str(e)}"}}'.encode('utf-8'))
+
+        elif path == '/api/youtube/cookies':
+            try:
+                data = json.loads(post_data)
+                content = data.get('content', '')
+                if not content or not content.strip():
+                    self.wfile.write(b'{"success": false, "error": "Cookie content cannot be empty"}')
+                    return
+                with open(COOKIES_FILE, 'w', encoding='utf-8') as f:
+                    f.write(content.strip() + '\n')
+                self.wfile.write(b'{"success": true, "message": "Cookies saved successfully"}')
+            except Exception as e:
+                self.wfile.write(json.dumps({'success': False, 'error': str(e)}).encode('utf-8'))
+            return
+
+        elif path == '/api/youtube/cookies/delete':
+            try:
+                cfile = get_cookies_filepath()
+                if os.path.exists(cfile):
+                    os.remove(cfile)
+                if os.path.exists(COOKIES_FILE):
+                    os.remove(COOKIES_FILE)
+                self.wfile.write(b'{"success": true, "message": "Cookies removed"}')
+            except Exception as e:
+                self.wfile.write(json.dumps({'success': False, 'error': str(e)}).encode('utf-8'))
+            return
 
         elif path == '/api/backup':
             try:
@@ -3311,6 +3668,18 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(b'{"success": true}')
             else:
                 self.wfile.write(b'{"success": false, "error": "Track not found"}')
+            return
+
+        elif path == '/api/youtube/cookies':
+            try:
+                cfile = get_cookies_filepath()
+                if os.path.exists(cfile):
+                    os.remove(cfile)
+                if os.path.exists(COOKIES_FILE):
+                    os.remove(COOKIES_FILE)
+                self.wfile.write(b'{"success": true, "message": "Cookies removed"}')
+            except Exception as e:
+                self.wfile.write(json.dumps({'success': False, 'error': str(e)}).encode('utf-8'))
             return
 
         self.wfile.write(b'{"error": "Endpoint not found"}')
