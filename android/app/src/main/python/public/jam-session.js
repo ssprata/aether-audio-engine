@@ -1,1501 +1,1856 @@
 /**
- * AetherJam - Modular Collaborative Jam Session Engine (v2.5.0)
+ * AetherJam - Rebuilt High-Fidelity Collaborative Jam Session Engine (v3.0.0)
  * 
  * Features:
- * - Real-time synchronized music listening with friends
- * - Pre-roll Readiness Handshake (ensures both players buffer before playing)
- * - Universal Play / Pause synchronization across all participants
- * - Multi-user track selection & shared queue
- * - Autoplay blocker detection with 1-tap sync banner
- * - Event-driven modular architecture using window.AetherPlayer
- * - Powered by Firebase Firestore realtime listeners (onSnapshot)
+ * - Real-time synchronized music listening with sub-300ms drift precision
+ * - Authoritative Firestore room data model at jams/{jamId} with monotonic seq counter
+ * - Mid-song joiner delay compensation without interrupting the leader
+ * - NTP-style clock offset estimation against Firestore server time
+ * - Universal equal control: shared play, pause, seek, and track change with transaction atomicity
+ * - Continuous three-tier drift correction (<150ms tight, 150ms-1.5s rate nudge, >1.5s hard seek)
+ * - Single-writer track-end queue advance with leader election and fallback
+ * - Automatic host handover on departure, heartbeat presence, room expiration, and member caps
+ * - Strict XSS prevention, zero IP-bound stream URL leaks, and browser autoplay unlocks
  */
 
-window.AetherJam = {
-  isActive: false,
-  isHost: false,
-  jamCode: null,
-  controlMode: 'everyone', // 'everyone' | 'host_only'
-  participants: [],
-  currentSong: null,
-  isPlaying: false,
-  trackOffset: 0,
-  serverTimestamp: 0,
+(function(root) {
+  'use strict';
 
-  // Internal control flags & timers
-  _unsubscribe: null,
-  _isApplyingRemote: false,
-  _heartbeatTimer: null,
-  _driftCheckTimer: null,
-  _handshakeTimer: null,
-  _startScheduleTimer: null,
-  _lastBroadcastTime: 0,
-  _lastAppliedTimestamp: 0,
-  _lastToastMessage: '',
-  _lastToastTime: 0,
-  _myParticipantId: null,
-  _isAudioReadyForCurrentTrack: false,
-  _roomStatus: 'idle', // 'idle' | 'buffering' | 'playing' | 'paused'
-  _isBufferingHandshake: false,
-  _myAudioReady: false,
-  _clockOffset: 0,
-  _isNaturalTrackEnd: false,
-  _lastUserClickTime: 0,
-  _playbackStartTime: 0,
+  const MAX_MEMBERS = 20;
+  const HEARTBEAT_INTERVAL_MS = 15000;
+  const DRIFT_CHECK_INTERVAL_MS = 3000;
+  const CLOCK_SYNC_INTERVAL_MS = 300000; // 5 minutes
+  const MEMBER_STALE_THRESHOLD_MS = 45000;
+  const ROOM_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-  // --- INITIALIZATION ---
+  function escapeHtml(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
-  init() {
-    this._myParticipantId = this.getParticipantId();
-    this.setupPlayerEventListeners();
-    this.setupAudioEngineHooks();
-    this.setupUIEventListeners();
-    this.checkUrlForJamInvite();
-    this.updatePillUI();
-    console.log('[AetherJam] Modular engine initialized. Device ID:', this._myParticipantId);
-  },
-
-  getParticipantId() {
-    let id = localStorage.getItem('aether_jam_device_id');
-    if (!id) {
-      if (typeof CloudSync !== 'undefined' && typeof CloudSync.getDeviceId === 'function') {
-        id = CloudSync.getDeviceId();
-      } else {
-        id = 'jam_dev_' + Math.random().toString(36).substring(2, 9);
-      }
-      localStorage.setItem('aether_jam_device_id', id);
+  function sanitizeAvatarUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (trimmed.length > 500) return '';
+    if (/^(https?:\/\/|\/[^\/\\])/i.test(trimmed)) {
+      return trimmed;
     }
-    return id;
-  },
+    return '';
+  }
 
-  getUserInfo() {
-    let username = 'Music Friend';
-    let avatar = '';
-    if (typeof state !== 'undefined' && state.profile) {
-      if (state.profile.username) username = state.profile.username;
-      if (state.profile.avatar) avatar = state.profile.avatar;
-    }
-    return { username, avatar };
-  },
+  const AetherJam = {
+    // Session State
+    isActive: false,
+    isHost: false,
+    jamCode: null,
+    hostId: null,
+    participants: [],
+    currentPlayback: null,
+    sharedQueue: [],
+    currentQueueIndex: 0,
+    controlMode: 'everyone', // 'everyone' | 'host_only'
 
-  canControl() {
-    if (!this.isActive) return false;
-    if (this.isHost) return true;
-    return (this.controlMode === 'everyone');
-  },
+    // Timing & Synchronization
+    _clockOffset: 0,
+    _lastClockSync: 0,
+    _lastAppliedSeq: 0,
+    _myLastWrittenSeq: 0,
+    _myParticipantId: null,
 
-  // --- CLOCK OFFSET CALIBRATION (SYSTEM CLOCK DRIFT NEUTRALIZATION) ---
+    // Concurrency & Flow Flags
+    _isApplyingRemote: false,
+    _isBuffering: false,
+    _isSeeking: false,
+    _isTransitioning: false,
+    _isPreviewActive: false,
+    _savedDjTransitionEnabled: null,
+    _consecutiveDriftCount: 0,
+    _syncStatus: 'in_sync', // 'in_sync' | 'syncing' | 'desync'
 
-  updateClockOffset(hostTimestamp) {
-    if (!hostTimestamp || this.isHost) {
-      this._clockOffset = 0;
-      return;
-    }
-    const now = Date.now();
-    const rawDiff = now - hostTimestamp;
-    // If the difference is under 1200ms, clocks are local or well-synchronized: no artificial offset needed
-    if (Math.abs(rawDiff) < 1200) {
-      this._clockOffset = 0;
-      return;
-    }
-    // Only compensate if there is a genuine multi-second system clock skew
-    if (this._clockOffset === null || this._clockOffset === undefined || this._clockOffset === 0) {
-      this._clockOffset = rawDiff;
-    } else {
-      this._clockOffset = Math.round(this._clockOffset * 0.8 + rawDiff * 0.2);
-    }
-  },
+    // Active Timers & Subscriptions
+    _unsubscribe: null,
+    _heartbeatTimer: null,
+    _driftCheckTimer: null,
+    _clockSyncTimer: null,
+    _seekDebounceTimer: null,
+    _lastToastMessage: '',
+    _lastToastTime: 0,
 
-  toLocalTime(hostTimestamp) {
-    if (!hostTimestamp) return Date.now();
-    if (this.isHost) return hostTimestamp;
-    return hostTimestamp + (this._clockOffset || 0);
-  },
+    // --- INITIALIZATION ---
 
-  // --- AUDIO ENGINE HOOKS (PRE-ROLL HOLD AT 0:00 & NATURAL END DETECTION) ---
-
-  setupAudioEngineHooks() {
-    const hook = () => {
-      const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-      if (audio && !audio._jamHooked) {
-        audio._jamHooked = true;
-
-        // Intercept play/playing event during buffering handshake
-        const handlePlaying = () => {
-          if (this.isActive && (this._roomStatus === 'buffering' || this._isBufferingHandshake)) {
-            console.log('[AetherJam] Audio fired playing during buffering handshake: holding paused at 0:00');
-            audio.pause();
-            audio.currentTime = 0;
-            if (typeof state !== 'undefined') {
-              state.isPlaying = false;
-              state.isUserPaused = true;
-            }
-            if (typeof updatePlayButtonUI === 'function') {
-              updatePlayButtonUI(false);
-            }
-            this._myAudioReady = true;
-          }
-        };
-
-        audio.addEventListener('playing', handlePlaying);
-
-        // Track natural completion of track
-        audio.addEventListener('ended', () => {
-          if (this.isActive) {
-            console.log('[AetherJam] Audio element ended naturally');
-            this._isNaturalTrackEnd = true;
-            setTimeout(() => {
-              this._isNaturalTrackEnd = false;
-            }, 3000);
-          }
-        });
-      }
-    };
-
-    hook();
-    setInterval(hook, 2000);
-  },
-
-  // --- SANITIZE FOR FIRESTORE (NO UNDEFINED VALUES) ---
-
-  sanitizeTrack(song) {
-    if (!song || typeof song !== 'object') return null;
-    return {
-      id: String(song.id || ''),
-      title: String(song.title || 'Unknown Track'),
-      artist: String(song.artist || 'Unknown Artist'),
-      album: String(song.album || song.albumName || ''),
-      thumbnail: String(song.thumbnail || ''),
-      duration: String(song.duration || '3:00'),
-      platform: String(song.platform || 'youtube'),
-      url: String(song.url || ''),
-      previewUrl: song.previewUrl ? String(song.previewUrl) : null,
-      _preResolvedYtId: song._preResolvedYtId ? String(song._preResolvedYtId) : null
-    };
-  },
-
-  // --- EVENT-DRIVEN HOOKS (LISTENS TO AETHER CUSTOM EVENTS) ---
-
-  setupPlayerEventListeners() {
-    // 1. Playback State Change (Play / Pause from click, spacebar, taskbar, SMTC, etc.)
-    window.addEventListener('aether:playbackstate', (e) => {
-      if (!this.isActive || this._isApplyingRemote || this._roomStatus === 'buffering' || this._isBufferingHandshake) return;
-      if (!this.canControl()) {
-        // Listening-only mode: revert local player state and inform guest
-        const incomingPlaying = !!(e.detail && e.detail.isPlaying);
-        if (this.isPlaying !== incomingPlaying) {
-          if (this.isPlaying) {
-            this.executePlaybackResume();
-          } else {
-            this.executePlaybackPause();
-          }
-          if (typeof showToast === 'function') {
-            showToast('Controls locked: Only the Host can change playback');
-          }
-        }
-        return;
-      }
-      const { isPlaying, position } = e.detail || {};
-      const pos = typeof position === 'number' ? position : (typeof state !== 'undefined' ? state.playbackPosition || 0 : 0);
-
-      if (isPlaying) {
-        this.broadcastPlay(this.currentSong || (typeof state !== 'undefined' ? state.currentSong : null), pos);
-      } else {
-        this.broadcastPause(pos);
-      }
-    });
-
-    // 2. Track Change (Song clicked in playlist, search, queue, etc. or natural track end)
-    window.addEventListener('aether:trackchange', async (e) => {
-      if (!this.isActive || this._isApplyingRemote) return;
-      if (!this.canControl()) {
-        // Listening-only mode: guest cannot change tracks
-        const changedSong = e.detail && e.detail.song;
-        if (this.currentSong && changedSong && changedSong.id !== this.currentSong.id) {
-          if (typeof showToast === 'function') {
-            showToast('Controls locked: Only the Host can change music');
-          }
-          this._isApplyingRemote = true;
-          if (window.AetherPlayer && typeof window.AetherPlayer.playTrack === 'function') {
-            window.AetherPlayer.playTrack(this.currentSong, 0, this.trackOffset || 0);
-          }
-          setTimeout(() => { this._isApplyingRemote = false; }, 800);
-        }
-        return;
-      }
-
-      const isNatural = this._isNaturalTrackEnd || (e.detail && e.detail.isNaturalEnd);
-      this._isNaturalTrackEnd = false;
-
-      // Natural End: If guest audio ends, Guest must NOT advance the room. Wait for Host!
-      if (!this.isHost && isNatural) {
-        console.log('[AetherJam] Guest natural track end detected: waiting for Host to advance queue...');
-        this.executePlaybackPause();
-        return;
-      }
-
-      // Natural End: If Host audio ends, provide a 600ms grace period for listeners before broadcasting next song
-      if (this.isHost && isNatural) {
-        console.log('[AetherJam] Host natural track end detected: waiting 600ms grace for listeners...');
-        await new Promise(r => setTimeout(r, 600));
-      }
-
-      const { song, index } = e.detail || {};
-      if (song) {
-        this.broadcastTrackChange(song, index || 0);
-      }
-    });
-
-    // 3. User Seek (Timeline scrubber drag/click)
-    window.addEventListener('aether:seek', (e) => {
-      if (!this.isActive || this._isApplyingRemote || this._roomStatus === 'buffering' || this._isBufferingHandshake) return;
-      if (!this.canControl()) {
-        // Revert seek if guest has no control
-        if (typeof state !== 'undefined' && state.duration) {
-          this.executeSeek(this.trackOffset || 0);
-        }
-        return;
-      }
-      const { position } = e.detail || {};
-      if (typeof position === 'number') {
-        this.broadcastSeek(position);
-      }
-    });
-
-    // 4. Track Ready (Audio engine loaded metadata / buffered)
-    window.addEventListener('aether:trackready', (e) => {
-      if (!this.isActive) return;
-      this.onTrackReady(e.detail || {});
-    });
-  },
-
-  // --- READINESS HANDSHAKE (PRE-ROLL SYNC) ---
-
-  async onTrackReady(detail) {
-    this._myAudioReady = true;
-    this._isAudioReadyForCurrentTrack = true;
-    if (!this.isActive || !this.jamCode) return;
-
-    console.log('[AetherJam] Local player buffered and ready for track. Status:', this._roomStatus);
-
-    // If currently in buffering handshake, keep audio held at 0:00
-    if (this._roomStatus === 'buffering' || this._isBufferingHandshake) {
-      this.executePlaybackPause();
-      this.executeSeek(0);
-    }
-
-    // Update readiness in Firestore participants list
-    try {
-      if (typeof fbDb === 'undefined' || !fbDb) return;
-      const docRef = fbDb.collection('jam_sessions').doc(this.jamCode);
-      const snapshot = await docRef.get();
-      if (!snapshot.exists) return;
-
-      const data = snapshot.data();
-      const participants = Array.isArray(data.participants) ? [...data.participants] : [];
-      let allReady = true;
-
-      participants.forEach(p => {
-        if (p.id === this._myParticipantId) {
-          p.ready = true;
-        }
-        if (!p.ready) {
-          allReady = false;
-        }
-      });
-
-      const updatePayload = {
-        participants: participants,
-        lastUpdated: Date.now(),
-        lastUpdatedBy: this._myParticipantId
-      };
-
-      if (typeof state !== 'undefined' && state.currentSong && state.currentSong._preResolvedYtId) {
-        if (this.currentSong) this.currentSong._preResolvedYtId = state.currentSong._preResolvedYtId;
-        updatePayload.currentSong = this.sanitizeTrack(state.currentSong);
-      }
-
-      // Host checks if all participants are ready to start playing together ONLY if room is actively buffering
-      if (this.isHost && data.status === 'buffering' && (allReady || participants.length <= 1)) {
-        console.log('[AetherJam] All participants ready! Triggering synchronized playback');
-        const startAnchor = Date.now() + 350;
-        updatePayload.status = 'playing';
-        updatePayload.isPlaying = true;
-        updatePayload.trackOffset = 0;
-        updatePayload.serverTimestamp = startAnchor;
-        updatePayload.scheduledStartTime = startAnchor;
-        updatePayload.lastAction = 'play';
-        await docRef.update(updatePayload);
-        this.schedulePlaybackStart(startAnchor);
-      } else {
-        await docRef.update(updatePayload);
-      }
-    } catch (err) {
-      console.warn('[AetherJam] Error updating readiness:', err);
-    }
-  },
-
-  schedulePlaybackStart(scheduledTime) {
-    this._roomStatus = 'playing';
-    this._isBufferingHandshake = false;
-    this._playbackStartTime = scheduledTime || Date.now();
-    clearTimeout(this._startScheduleTimer);
-
-    const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-    if (audio && audio.playbackRate !== 1.0) {
-      audio.playbackRate = 1.0;
-    }
-
-    const delay = Math.max(0, scheduledTime - Date.now());
-    console.log(`[AetherJam] Scheduling synchronized playback start in ${delay}ms`);
-    this._startScheduleTimer = setTimeout(() => {
-      if (this.isActive) {
-        this.executePlaybackResume();
-      }
-    }, delay);
-  },
-
-  // --- ROOM CODE GENERATOR ---
-
-  generateRoomCode() {
-    const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-    let code = 'JAM-';
-    for (let i = 0; i < 4; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return code;
-  },
-
-  // --- CREATE JAM SESSION (HOST) ---
-
-  async createJam() {
-    if (typeof fbDb === 'undefined' || !fbDb) {
-      if (typeof showToast === 'function') showToast('Firebase connection is offline');
-      return;
-    }
-
-    const { username, avatar } = this.getUserInfo();
-    const code = this.generateRoomCode();
-    this.jamCode = code;
-    this.isHost = true;
-    this.controlMode = 'everyone';
-    this.isActive = true;
-
-    const currentTrack = (typeof state !== 'undefined' && state.currentSong) ? this.sanitizeTrack(state.currentSong) : null;
-    const rawQueue = (typeof state !== 'undefined' && Array.isArray(state.playQueue)) ? state.playQueue : [];
-    const sanitizedQueue = rawQueue.slice(0, 50).map(t => this.sanitizeTrack(t)).filter(Boolean);
-    const queueIdx = (typeof state !== 'undefined' && typeof state.currentQueueIndex === 'number') ? state.currentQueueIndex : 0;
-    const isPlaying = (typeof state !== 'undefined' && state.isPlaying);
-    const playbackPos = (typeof state !== 'undefined' && state.playbackPosition) ? state.playbackPosition : 0;
-
-    const myParticipant = {
-      id: this._myParticipantId,
-      name: username,
-      avatar: avatar,
-      isHost: true,
-      ready: true,
-      lastPing: Date.now()
-    };
-
-    const sessionData = {
-      code: code,
-      hostId: this._myParticipantId,
-      hostName: username,
-      hostAvatar: avatar,
-      status: isPlaying ? 'playing' : 'paused',
-      controlMode: 'everyone',
-      currentSong: currentTrack,
-      currentQueueIndex: queueIdx,
-      playQueue: sanitizedQueue,
-      isPlaying: !!isPlaying,
-      trackOffset: playbackPos,
-      serverTimestamp: Date.now(),
-      scheduledStartTime: null,
-      lastAction: 'create',
-      lastUpdated: Date.now(),
-      lastUpdatedBy: this._myParticipantId,
-      participants: [myParticipant]
-    };
-
-    try {
-      if (typeof showToast === 'function') showToast('Creating Jam Session...');
-      await fbDb.collection('jam_sessions').doc(code).set(sessionData);
-
-      this.participants = [myParticipant];
-      this.currentSong = currentTrack;
-      this.isPlaying = !!isPlaying;
-
-      this.startRealtimeListener(code);
-      this.startHeartbeat(code);
+    init() {
+      this._myParticipantId = this.getParticipantId();
+      this.setupPlayerEventListeners();
+      this.setupAudioEngineHooks();
+      this.setupUIEventListeners();
+      this.checkUrlForJamInvite();
       this.updatePillUI();
-      this.renderJamModal();
+      console.log('[AetherJam] Engine v3.0 initialized. Device/User ID:', this._myParticipantId);
+    },
 
-      if (typeof showToast === 'function') showToast(`Jam Session ${code} active!`);
-    } catch (err) {
-      console.error('[AetherJam] Error creating jam:', err);
-      this.isActive = false;
-      this.isHost = false;
-      this.jamCode = null;
-      if (typeof showToast === 'function') showToast('Failed to create Jam: ' + (err.message || 'Check connection'));
-    }
-  },
-
-  // --- JOIN JAM SESSION (GUEST) ---
-
-  async joinJam(rawCode) {
-    if (!rawCode) return;
-    let code = rawCode.trim().toUpperCase();
-    if (!code.startsWith('JAM-') && code.length === 4) {
-      code = 'JAM-' + code;
-    }
-
-    if (typeof fbDb === 'undefined' || !fbDb) {
-      if (typeof showToast === 'function') showToast('Firebase connection is offline');
-      return;
-    }
-
-    try {
-      if (typeof showToast === 'function') showToast('Connecting to Jam...');
-      const docRef = fbDb.collection('jam_sessions').doc(code);
-      const snapshot = await docRef.get();
-
-      if (!snapshot.exists) {
-        if (typeof showToast === 'function') showToast(`Jam room "${code}" not found.`);
-        return;
+    getParticipantId() {
+      if (typeof fbAuth !== 'undefined' && fbAuth && fbAuth.currentUser && fbAuth.currentUser.uid) {
+        return fbAuth.currentUser.uid;
       }
-
-      const data = snapshot.data();
-      if (data.status === 'ended') {
-        if (typeof showToast === 'function') showToast('This Jam session has ended.');
-        return;
-      }
-
-      const { username, avatar } = this.getUserInfo();
-      this.jamCode = code;
-      this.isHost = (data.hostId === this._myParticipantId);
-      this.controlMode = data.controlMode || 'everyone';
-      this.isActive = true;
-      this._isApplyingRemote = true;
-
-      // Stop and clear any local playback and queue from before joining
-      if (window.AetherPlayer && typeof window.AetherPlayer.stop === 'function') {
-        window.AetherPlayer.stop();
-      }
-      if (window.AetherPlayer && typeof window.AetherPlayer.setQueue === 'function') {
-        window.AetherPlayer.setQueue(data.playQueue || []);
-      }
-
-      const participants = Array.isArray(data.participants) ? [...data.participants] : [];
-      const existingIdx = participants.findIndex(p => p.id === this._myParticipantId);
-      const myParticipantObj = {
-        id: this._myParticipantId,
-        name: username,
-        avatar: avatar,
-        isHost: this.isHost,
-        ready: false,
-        lastPing: Date.now()
-      };
-
-      if (existingIdx !== -1) {
-        participants[existingIdx] = myParticipantObj;
-      } else {
-        participants.push(myParticipantObj);
-      }
-
-      await docRef.update({
-        participants: participants,
-        lastUpdated: Date.now(),
-        lastUpdatedBy: this._myParticipantId
-      });
-
-      this.participants = participants;
-      this.startRealtimeListener(code);
-      this.startHeartbeat(code);
-      if (!this.isHost) {
-        this.startDriftCorrection();
-      }
-      this.updatePillUI();
-      this.renderJamModal();
-
-      // Synchronize immediately from initial room snapshot
-      this.applyRemoteUpdate(data, true);
-
-      if (typeof showToast === 'function') showToast(`Joined Jam ${code}! Listening with ${data.hostName || 'friends'}`);
-    } catch (err) {
-      console.error('[AetherJam] Error joining jam:', err);
-      if (typeof showToast === 'function') showToast('Could not join Jam: ' + (err.message || 'Check connection'));
-    }
-  },
-
-  // --- LEAVE / END JAM SESSION ---
-
-  async leaveJam() {
-    if (!this.isActive || !this.jamCode) return;
-    const code = this.jamCode;
-
-    this.stopRealtimeListener();
-    this.stopHeartbeat();
-    this.stopDriftCorrection();
-    this.hideAutoplayBanner();
-    clearTimeout(this._handshakeTimer);
-    clearTimeout(this._startScheduleTimer);
-    this._roomStatus = 'idle';
-    this._isBufferingHandshake = false;
-    this._clockOffset = 0;
-    const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-    if (audio && audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-
-    if (this.isHost) {
-      await this.endJam();
-      return;
-    }
-
-    try {
-      if (typeof fbDb !== 'undefined' && fbDb) {
-        const docRef = fbDb.collection('jam_sessions').doc(code);
-        const snapshot = await docRef.get();
-        if (snapshot.exists) {
-          const data = snapshot.data();
-          const updated = (data.participants || []).filter(p => p.id !== this._myParticipantId);
-          await docRef.update({
-            participants: updated,
-            lastUpdated: Date.now(),
-            lastUpdatedBy: this._myParticipantId
-          });
-        }
-      }
-    } catch (err) {
-      console.warn('[AetherJam] Error leaving room:', err);
-    }
-
-    this.isActive = false;
-    this.isHost = false;
-    this.jamCode = null;
-    this.participants = [];
-    this.updatePillUI();
-    this.renderJamModal();
-    if (typeof showToast === 'function') showToast('Left Jam session');
-  },
-
-  async endJam() {
-    if (!this.jamCode) return;
-    const code = this.jamCode;
-
-    try {
-      if (typeof fbDb !== 'undefined' && fbDb) {
-        await fbDb.collection('jam_sessions').doc(code).update({
-          status: 'ended',
-          isPlaying: false,
-          lastUpdated: Date.now(),
-          lastUpdatedBy: this._myParticipantId,
-          lastAction: 'end'
-        });
-      }
-    } catch (err) {
-      console.warn('[AetherJam] Error ending room:', err);
-    }
-
-    this.stopRealtimeListener();
-    this.stopHeartbeat();
-    this.stopDriftCorrection();
-    this.hideAutoplayBanner();
-    clearTimeout(this._handshakeTimer);
-    clearTimeout(this._startScheduleTimer);
-    this._roomStatus = 'idle';
-    this._isBufferingHandshake = false;
-    this._clockOffset = 0;
-    if (audio && audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-    this.isActive = false;
-    this.isHost = false;
-    this.jamCode = null;
-    this.participants = [];
-    this.updatePillUI();
-    this.renderJamModal();
-    if (typeof showToast === 'function') showToast('Jam session ended');
-  },
-
-  // --- REALTIME FIRESTORE LISTENER ---
-
-  startRealtimeListener(code) {
-    this.stopRealtimeListener();
-    if (typeof fbDb === 'undefined' || !fbDb) return;
-
-    const docRef = fbDb.collection('jam_sessions').doc(code);
-    this._unsubscribe = docRef.onSnapshot((doc) => {
-      if (!doc.exists) {
-        if (typeof showToast === 'function') showToast('Jam session was closed');
-        this.leaveJam();
-        return;
-      }
-
-      const data = doc.data();
-      if (!data) return;
-
-      if (data.status === 'ended') {
-        if (typeof showToast === 'function') showToast('Jam session ended by the host');
-        this.leaveJam();
-        return;
-      }
-
-      if (Array.isArray(data.participants)) {
-        this.participants = data.participants;
-        this.updatePillUI();
-        this.updateParticipantsUI();
-      }
-
-      if (data.controlMode) {
-        this.controlMode = data.controlMode;
-      }
-
-      // If this device triggered this update, ignore to prevent feedback loops
-      if (data.lastUpdatedBy === this._myParticipantId) {
-        return;
-      }
-
-      const remoteSong = data.currentSong;
-      const localSong = (typeof state !== 'undefined') ? state.currentSong : null;
-      const isDifferentSong = remoteSong && (!localSong || localSong.id !== remoteSong.id);
-
-      // Always apply remote update first so Host switches track when Guest picks a song!
-      this.applyRemoteUpdate(data, false);
-
-      // HOST HANDSHAKE ARBITER:
-      // If room is buffering and Host sees all active participants are ready (and Host has loaded the track), transition to playing!
-      if (this.isHost && data.status === 'buffering' && !isDifferentSong) {
-        const parts = Array.isArray(data.participants) ? data.participants : [];
-        const allReady = parts.length > 0 && parts.every(p => p.ready);
-        if (allReady && this._myAudioReady) {
-          console.log('[AetherJam] Host detected all participants ready! Triggering synchronized playback');
-          const startAnchor = Date.now() + 350;
-          docRef.update({
-            status: 'playing',
-            isPlaying: true,
-            trackOffset: 0,
-            serverTimestamp: startAnchor,
-            scheduledStartTime: startAnchor,
-            lastAction: 'play',
-            lastUpdated: Date.now(),
-            lastUpdatedBy: this._myParticipantId
-          }).catch(() => {});
-          this.schedulePlaybackStart(startAnchor);
-        }
-      }
-    }, (err) => {
-      console.warn('[AetherJam] Realtime listener error:', err);
-    });
-  },
-
-  stopRealtimeListener() {
-    if (this._unsubscribe) {
-      this._unsubscribe();
-      this._unsubscribe = null;
-    }
-  },
-
-  // --- APPLY REMOTE UPDATE ---
-
-  applyRemoteUpdate(data, isInitial = false) {
-    if (!data) return;
-    this._isApplyingRemote = true;
-
-    try {
-      this.updateClockOffset(data.lastUpdated || data.serverTimestamp);
-
-      const now = Date.now();
-      const hostNow = now - (this._clockOffset || 0);
-      const serverTime = data.serverTimestamp || hostNow;
-      const baseOffset = (typeof data.trackOffset === 'number') ? data.trackOffset : 0;
-      const isRemotePlaying = !!data.isPlaying;
-
-      if (data.status === 'buffering') {
-        this._roomStatus = 'buffering';
-        this._isBufferingHandshake = true;
-      } else if (data.status === 'playing') {
-        this._roomStatus = 'playing';
-        this._isBufferingHandshake = false;
-      } else if (data.status === 'paused') {
-        this._roomStatus = 'paused';
-        this._isBufferingHandshake = false;
-      }
-
-      let expectedSeconds = baseOffset;
-      if (isRemotePlaying && data.status === 'playing') {
-        const elapsed = Math.max(0, (hostNow - serverTime) / 1000);
-        expectedSeconds = baseOffset + elapsed;
-      }
-
-      this.isPlaying = isRemotePlaying && data.status === 'playing';
-      this.trackOffset = baseOffset;
-      this.serverTimestamp = serverTime;
-
-      // 1. Synchronize Shared Queue
-      if (Array.isArray(data.playQueue) && data.playQueue.length > 0) {
-        if (window.AetherPlayer && typeof window.AetherPlayer.setQueue === 'function') {
-          const currentQueue = (typeof state !== 'undefined' && Array.isArray(state.playQueue)) ? state.playQueue : [];
-          const currentIds = currentQueue.map(s => s.id).join(',');
-          const remoteIds = data.playQueue.map(s => s.id).join(',');
-          if (currentIds !== remoteIds || isInitial) {
-            console.log('[AetherJam] Synchronizing shared queue from host:', data.playQueue.length, 'tracks');
-            window.AetherPlayer.setQueue(data.playQueue);
-          }
-        }
-      }
-
-      const remoteSong = data.currentSong;
-      const localSong = (typeof state !== 'undefined') ? state.currentSong : null;
-      const isDifferentSong = remoteSong && (!localSong || localSong.id !== remoteSong.id);
-
-      // 2. Track Change Execution (Universal for Host & all Guests)
-      if (isDifferentSong || (isInitial && remoteSong)) {
-        console.log('[AetherJam] Remote track change to:', remoteSong.title, 'at', expectedSeconds, 'status:', data.status);
-        this.currentSong = remoteSong;
-        this._isAudioReadyForCurrentTrack = false;
-        this._myAudioReady = false;
-
-        const qIndex = (typeof data.currentQueueIndex === 'number') ? data.currentQueueIndex : 0;
-        if (data.status === 'paused' || !isRemotePlaying) {
-          // Host is paused: load track in paused state and do NOT start playing
-          if (window.AetherPlayer && typeof window.AetherPlayer.loadPausedTrack === 'function') {
-            window.AetherPlayer.loadPausedTrack(remoteSong, qIndex, expectedSeconds);
-          } else if (window.AetherPlayer && typeof window.AetherPlayer.playTrack === 'function') {
-            window.AetherPlayer.playTrack(remoteSong, qIndex, expectedSeconds);
-            setTimeout(() => { this.executePlaybackPause(); }, 50);
-          }
-          this._showSyncToast(`Paused: ${remoteSong.title}`);
-          return;
-        }
-
-        // Room is buffering or playing: load track to buffer
-        if (data.status === 'buffering') {
-          this._roomStatus = 'buffering';
-          this._isBufferingHandshake = true;
-        }
-
-        if (window.AetherPlayer && typeof window.AetherPlayer.playTrack === 'function') {
-          window.AetherPlayer.playTrack(remoteSong, qIndex, expectedSeconds);
-        } else if (typeof playSong === 'function') {
-          playSong(remoteSong, qIndex);
-        }
-
-        if (data.status === 'buffering') {
-          this._showSyncToast(`Syncing: ${remoteSong.title}`);
+      let id = (typeof localStorage !== 'undefined') ? localStorage.getItem('aether_jam_device_id') : null;
+      if (!id) {
+        if (typeof CloudSync !== 'undefined' && typeof CloudSync.getDeviceId === 'function') {
+          id = CloudSync.getDeviceId();
         } else {
-          this._showSyncToast(`Now playing: ${remoteSong.title}`);
+          id = 'jam_usr_' + Math.random().toString(36).substring(2, 10);
         }
-
-        // Check if browser blocked autoplay on this tab
-        this.verifyAutoplay();
-        return;
+        try { localStorage.setItem('aether_jam_device_id', id); } catch (e) {}
       }
+      return id;
+    },
 
-      // 3. Play / Pause Synchronization
-      const isLocalPlaying = typeof state !== 'undefined' ? !!state.isPlaying : false;
-
-      // Check if scheduled start is pending
-      if (data.status === 'playing' && data.scheduledStartTime) {
-        const localScheduled = this.toLocalTime(data.scheduledStartTime);
-        if (localScheduled > now) {
-          this.schedulePlaybackStart(localScheduled);
-          this._showSyncToast('Synced playback started');
-          return;
-        }
+    getUserInfo() {
+      let username = 'Music Friend';
+      let avatar = '';
+      if (typeof state !== 'undefined' && state.profile) {
+        if (state.profile.username) username = String(state.profile.username).substring(0, 30);
+        if (state.profile.avatar) avatar = String(state.profile.avatar);
       }
+      return { username, avatar };
+    },
 
-      if (isRemotePlaying && !isLocalPlaying && data.status === 'playing') {
-        console.log('[AetherJam] Remote resumed playback at', expectedSeconds);
-        this.executeSeek(expectedSeconds);
-        this.executePlaybackResume();
-        this._playbackStartTime = Date.now();
-        this._showSyncToast('Playback resumed');
-      } else if (!isRemotePlaying && isLocalPlaying) {
-        console.log('[AetherJam] Remote paused playback at', expectedSeconds);
-        this.executeSeek(expectedSeconds);
-        this.executePlaybackPause();
-        const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-        if (audio && audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-        this._showSyncToast('Playback paused');
-      } else if (isRemotePlaying && isLocalPlaying && !this.isHost && data.status === 'playing') {
-        // Guest clock drift check: only hard-seek if severe desync (> 2.0s), otherwise drift timer micro-syncs smoothly
-        const currentLocalSec = typeof state !== 'undefined' ? (state.playbackPosition || 0) : 0;
-        const drift = Math.abs(currentLocalSec - expectedSeconds);
-        if (drift > 2.0 && typeof state !== 'undefined' && state.duration && expectedSeconds < state.duration - 1) {
-          console.log(`[AetherJam] Severe drift recovery (${drift.toFixed(2)}s) -> seeking to ${expectedSeconds.toFixed(2)}s`);
-          this.executeSeek(expectedSeconds);
-          this._playbackStartTime = Date.now();
-        }
+    async ensureAuth() {
+      if (typeof firebase === 'undefined' || !fbAuth) {
+        if (typeof initFirebase === 'function') initFirebase();
       }
-    } catch (err) {
-      console.warn('[AetherJam] Error applying remote update:', err);
-    } finally {
-      // Cooldown before unlocking outbound broadcasts
-      setTimeout(() => {
-        this._isApplyingRemote = false;
-      }, 500);
-    }
-  },
-
-  // --- OUTBOUND BROADCAST METHODS ---
-
-  async broadcastTrackChange(song, queueIndex) {
-    if (!this.isActive || !this.canControl() || this._isApplyingRemote) return;
-    const now = Date.now();
-    const sanitizedSong = this.sanitizeTrack(song);
-    this.currentSong = sanitizedSong;
-    this.trackOffset = 0;
-    this.serverTimestamp = now;
-    this._roomStatus = 'buffering';
-    this._isBufferingHandshake = true;
-    this._myAudioReady = false;
-
-    // Reset readiness on ALL participants so everyone handshakes!
-    const updatedParticipants = (this.participants || []).map(p => ({
-      ...p,
-      ready: false
-    }));
-
-    const rawQueue = (typeof state !== 'undefined' && Array.isArray(state.playQueue)) ? state.playQueue : [];
-    const sanitizedQueue = rawQueue.slice(0, 50).map(t => this.sanitizeTrack(t)).filter(Boolean);
-
-    try {
-      const docRef = fbDb.collection('jam_sessions').doc(this.jamCode);
-      await docRef.update({
-        currentSong: sanitizedSong,
-        currentQueueIndex: queueIndex || 0,
-        playQueue: sanitizedQueue,
-        status: 'buffering',
-        isPlaying: false,
-        trackOffset: 0,
-        serverTimestamp: now,
-        scheduledStartTime: null,
-        participants: updatedParticipants,
-        lastUpdated: now,
-        lastUpdatedBy: this._myParticipantId,
-        lastAction: 'track_change'
-      });
-      console.log('[AetherJam] Broadcast track change (buffering):', sanitizedSong.title);
-
-      // Host safety timeout: force playback after 3.5s if a slow guest hasn't responded
-      if (this.isHost) {
-        clearTimeout(this._handshakeTimer);
-        this._handshakeTimer = setTimeout(async () => {
-          if (this.isActive && this.jamCode) {
+      if (!fbAuth) {
+        throw new Error('Firebase Auth unavailable. Check internet connection.');
+      }
+      if (!fbAuth.currentUser) {
+        try {
+          if (firebase.auth && firebase.auth.Auth && firebase.auth.Auth.Persistence) {
             try {
-              const snap = await docRef.get();
-              if (snap.exists && snap.data().status === 'buffering') {
-                console.log('[AetherJam] Handshake safety timer fired: starting playback');
-                const startAnchor = Date.now() + 150;
-                await docRef.update({
-                  status: 'playing',
-                  isPlaying: true,
-                  serverTimestamp: startAnchor,
-                  scheduledStartTime: startAnchor,
-                  lastAction: 'play',
-                  lastUpdated: Date.now(),
-                  lastUpdatedBy: this._myParticipantId
-                });
-                this.schedulePlaybackStart(startAnchor);
-              }
-            } catch (e) {}
+              await fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+            } catch (pErr) {
+              try {
+                await fbAuth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
+              } catch (sErr) {}
+            }
           }
-        }, 3500);
-      }
-    } catch (err) {
-      console.warn('[AetherJam] Broadcast track change error:', err);
-    }
-  },
-
-  async broadcastPlay(song, position) {
-    if (!this.isActive || !this.canControl() || this._isApplyingRemote) return;
-    const now = Date.now();
-    const startAnchor = now + 250;
-    this.isPlaying = true;
-    this.trackOffset = position || 0;
-    this.serverTimestamp = startAnchor;
-    this._playbackStartTime = startAnchor;
-
-    // Pause briefly locally so initiator waits 250ms for the synchronized anchor with listeners
-    this.executePlaybackPause();
-    this.schedulePlaybackStart(startAnchor);
-
-    try {
-      const docRef = fbDb.collection('jam_sessions').doc(this.jamCode);
-      await docRef.update({
-        status: 'playing',
-        isPlaying: true,
-        trackOffset: position || 0,
-        serverTimestamp: startAnchor,
-        scheduledStartTime: startAnchor,
-        lastUpdated: now,
-        lastUpdatedBy: this._myParticipantId,
-        lastAction: 'play'
-      });
-      console.log('[AetherJam] Broadcast PLAY event at', position, 'scheduled for anchor in 250ms');
-    } catch (err) {
-      console.warn('[AetherJam] Broadcast play error:', err);
-    }
-  },
-
-  async broadcastPause(position) {
-    if (!this.isActive || !this.canControl() || this._isApplyingRemote) return;
-    const now = Date.now();
-    this.isPlaying = false;
-    this.trackOffset = position || 0;
-    this.serverTimestamp = now;
-    clearTimeout(this._startScheduleTimer);
-
-    const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-    if (audio && audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-
-    try {
-      const docRef = fbDb.collection('jam_sessions').doc(this.jamCode);
-      await docRef.update({
-        status: 'paused',
-        isPlaying: false,
-        trackOffset: position || 0,
-        serverTimestamp: now,
-        scheduledStartTime: null,
-        lastUpdated: now,
-        lastUpdatedBy: this._myParticipantId,
-        lastAction: 'pause'
-      });
-      console.log('[AetherJam] Broadcast PAUSE event at', position);
-    } catch (err) {
-      console.warn('[AetherJam] Broadcast pause error:', err);
-    }
-  },
-
-  async broadcastSeek(position) {
-    if (!this.isActive || !this.canControl() || this._isApplyingRemote) return;
-    const now = Date.now();
-    this.trackOffset = position || 0;
-    this.serverTimestamp = now;
-
-    try {
-      const docRef = fbDb.collection('jam_sessions').doc(this.jamCode);
-      await docRef.update({
-        trackOffset: position || 0,
-        serverTimestamp: now,
-        lastUpdated: now,
-        lastUpdatedBy: this._myParticipantId,
-        lastAction: 'seek'
-      });
-      console.log('[AetherJam] Broadcast SEEK event to', position);
-    } catch (err) {
-      console.warn('[AetherJam] Broadcast seek error:', err);
-    }
-  },
-
-  // --- LOCAL EXECUTION HELPERS (USES WINDOW.AETHERPLAYER) ---
-
-  executeSeek(seconds) {
-    const prevApplying = this._isApplyingRemote;
-    this._isApplyingRemote = true;
-    try {
-      if (window.AetherPlayer && typeof window.AetherPlayer.seek === 'function') {
-        window.AetherPlayer.seek(seconds);
-      } else if (typeof state !== 'undefined' && state.duration && typeof seekToPercentage === 'function') {
-        seekToPercentage(seconds / state.duration);
-      }
-    } finally {
-      setTimeout(() => {
-        this._isApplyingRemote = prevApplying;
-      }, 400);
-    }
-  },
-
-  executePlaybackResume() {
-    const prevApplying = this._isApplyingRemote;
-    this._isApplyingRemote = true;
-    try {
-      if (window.AetherPlayer && typeof window.AetherPlayer.resume === 'function') {
-        window.AetherPlayer.resume();
-      } else if (typeof togglePlayPause === 'function') {
-        togglePlayPause();
-      }
-    } finally {
-      setTimeout(() => {
-        this._isApplyingRemote = prevApplying;
-      }, 400);
-    }
-  },
-
-  executePlaybackPause() {
-    const prevApplying = this._isApplyingRemote;
-    this._isApplyingRemote = true;
-    try {
-      if (window.AetherPlayer && typeof window.AetherPlayer.pause === 'function') {
-        window.AetherPlayer.pause();
-      } else if (typeof togglePlayPause === 'function') {
-        togglePlayPause();
-      }
-    } finally {
-      setTimeout(() => {
-        this._isApplyingRemote = prevApplying;
-      }, 400);
-    }
-  },
-
-  // --- AUTOPLAY DETECTION & BANNER ---
-
-  verifyAutoplay() {
-    setTimeout(() => {
-      // If audio context is suspended, or audio element is paused while room is playing, show tap-to-sync banner
-      const isSuspended = window.AetherAudioEngine && AetherAudioEngine.ctx && AetherAudioEngine.ctx.state === 'suspended';
-      const audioEl = window.AetherAudioEngine && AetherAudioEngine.audioElement;
-      const isAudioBlocked = this.isPlaying && (
-        (audioEl && audioEl.paused) ||
-        (typeof state !== 'undefined' && !state.isPlaying)
-      );
-
-      if (isSuspended || isAudioBlocked) {
-        this.showAutoplayBanner();
-      } else {
-        this.hideAutoplayBanner();
-      }
-    }, 1200);
-  },
-
-  showAutoplayBanner() {
-    let banner = document.getElementById('jamAutoplayBanner');
-    if (!banner) {
-      banner = document.createElement('div');
-      banner.id = 'jamAutoplayBanner';
-      banner.className = 'jam-autoplay-banner';
-      banner.innerHTML = `
-        <div class="jam-autoplay-content">
-          <span class="jam-autoplay-icon">🔊</span>
-          <span>Tap to sync audio with Jam session</span>
-          <button class="btn btn-sm btn-primary" id="btnJamTapToSync">Tune In</button>
-        </div>
-      `;
-      document.body.appendChild(banner);
-      banner.querySelector('#btnJamTapToSync').addEventListener('click', async () => {
-        if (window.AetherAudioEngine && AetherAudioEngine.ctx && AetherAudioEngine.ctx.state === 'suspended') {
-          await AetherAudioEngine.ctx.resume().catch(() => {});
+          await fbAuth.signInAnonymously();
+        } catch (authErr) {
+          console.error('[AetherJam] Anonymous sign-in error:', authErr);
+          if (authErr && authErr.code === 'auth/network-request-failed') {
+            throw new Error('Auth network request failed. Please check your network connection or verify Anonymous Sign-in is enabled in Firebase Console.');
+          }
+          throw authErr;
         }
-        if (window.AetherAudioEngine && AetherAudioEngine.audioElement) {
+      }
+      if (fbAuth.currentUser) {
+        this._myParticipantId = fbAuth.currentUser.uid;
+      }
+      return fbAuth.currentUser;
+    },
+
+    canControl() {
+      if (!this.isActive) return false;
+      if (this.isHost) return true;
+      return (this.controlMode === 'everyone');
+    },
+
+    // --- ROOM CODE GENERATOR ---
+
+    generateRoomCode() {
+      // 8-character unguessable alphanumeric room code (32^8 = 1.099 trillion combinations)
+      const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+      let code = '';
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        for (let i = 0; i < 8; i++) {
+          code += chars[bytes[i] % chars.length];
+        }
+      } else {
+        for (let i = 0; i < 8; i++) {
+          code += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+      }
+      return code;
+    },
+
+    // --- NTP-STYLE CLOCK OFFSET ESTIMATION ---
+
+    async calibrateClockOffset(numSamples = 3) {
+      if (typeof fbDb === 'undefined' || !fbDb) return 0;
+      const samples = [];
+      const userDocId = this._myParticipantId || this.getParticipantId();
+
+      for (let i = 0; i < numSamples; i++) {
+        const clientSendTime = Date.now();
+        try {
+          const syncDocRef = fbDb.collection('time_sync').doc(userDocId);
+          await syncDocRef.set({
+            t: firebase.firestore.FieldValue.serverTimestamp(),
+            clientSend: clientSendTime
+          });
+          const snap = await syncDocRef.get();
+          const clientReceiveTime = Date.now();
+          const rtt = Math.max(1, clientReceiveTime - clientSendTime);
+
+          if (snap.exists) {
+            const data = snap.data();
+            const serverTime = this.timestampToMillis(data.t);
+            if (serverTime > 0) {
+              // Standard NTP algorithm: offset = serverTime - (clientSendTime + RTT / 2)
+              const offset = serverTime - (clientSendTime + (rtt / 2));
+              samples.push({ rtt, offset });
+            }
+          }
+        } catch (err) {
+          // Fallback: estimate from server header if available
           try {
-            await AetherAudioEngine.audioElement.play();
+            const t0 = Date.now();
+            const resp = await fetch('/api/search?q=ping', { method: 'HEAD' }).catch(() => null);
+            const t1 = Date.now();
+            if (resp && resp.headers.get('date')) {
+              const serverTime = new Date(resp.headers.get('date')).getTime();
+              const rtt = Math.max(1, t1 - t0);
+              const offset = serverTime - (t0 + (rtt / 2));
+              samples.push({ rtt, offset });
+            }
           } catch (e) {}
         }
-        this.executePlaybackResume();
-        if (this.currentSong && this.isPlaying) {
-          const now = Date.now();
-          const elapsed = (now - this.serverTimestamp) / 1000;
-          const target = this.trackOffset + Math.max(0, elapsed);
-          this.executeSeek(target);
+        if (i < numSamples - 1) {
+          await new Promise(r => setTimeout(r, 60));
         }
-        this.hideAutoplayBanner();
-      });
-    }
-    banner.style.display = 'flex';
-  },
+      }
 
-  hideAutoplayBanner() {
-    const banner = document.getElementById('jamAutoplayBanner');
-    if (banner) banner.style.display = 'none';
-  },
+      if (samples.length > 0) {
+        // Choose sample with lowest Round-Trip Time (least network jitter)
+        samples.sort((a, b) => a.rtt - b.rtt);
+        this._clockOffset = Math.round(samples[0].offset);
+        this._lastClockSync = Date.now();
+        console.log(`[AetherJam] NTP offset calibrated: ${this._clockOffset}ms (RTT: ${samples[0].rtt}ms)`);
+      }
+      return this._clockOffset;
+    },
 
-  // --- BACKGROUND MAINTENANCE (HEARTBEAT & DRIFT) ---
+    getEstimatedServerTime() {
+      return Date.now() + (this._clockOffset || 0);
+    },
 
-  startHeartbeat(code) {
-    this.stopHeartbeat();
-    this._heartbeatTimer = setInterval(async () => {
-      if (!this.isActive || !this.jamCode || typeof fbDb === 'undefined' || !fbDb) return;
-      try {
-        const docRef = fbDb.collection('jam_sessions').doc(code);
-        const snapshot = await docRef.get();
-        if (snapshot.exists) {
-          const data = snapshot.data();
-          const now = Date.now();
-          const participants = (data.participants || []).filter(p => (now - (p.lastPing || 0)) < 45000);
-          const selfIdx = participants.findIndex(p => p.id === this._myParticipantId);
-          if (selfIdx !== -1) {
-            participants[selfIdx].lastPing = now;
-          }
-          await docRef.update({ participants });
-        }
-      } catch (e) {}
-    }, 20000);
-  },
+    timestampToMillis(ts) {
+      if (!ts) return 0;
+      if (typeof ts.toMillis === 'function') return ts.toMillis();
+      if (ts instanceof Date) return ts.getTime();
+      if (typeof ts.seconds === 'number') {
+        return (ts.seconds * 1000) + Math.round((ts.nanoseconds || 0) / 1000000);
+      }
+      if (typeof ts === 'number') return ts;
+      if (typeof ts === 'string') {
+        const parsed = new Date(ts).getTime();
+        return isNaN(parsed) ? 0 : parsed;
+      }
+      return 0;
+    },
 
-  stopHeartbeat() {
-    if (this._heartbeatTimer) {
-      clearInterval(this._heartbeatTimer);
-      this._heartbeatTimer = null;
-    }
-  },
+    computeExpectedPosition(playback, estimatedServerNow) {
+      if (!playback) return 0;
+      const baseMs = typeof playback.positionMs === 'number' ? playback.positionMs : 0;
+      if (playback.status === 'playing') {
+        const anchorMs = this.timestampToMillis(playback.anchorTime) || estimatedServerNow;
+        const elapsedMs = Math.max(0, estimatedServerNow - anchorMs);
+        return (baseMs + elapsedMs) / 1000;
+      }
+      return baseMs / 1000;
+    },
 
-  startDriftCorrection() {
-    this.stopDriftCorrection();
-    this._driftCheckTimer = setInterval(() => {
-      if (!this.isActive || this.isHost || !this.isPlaying || this._roomStatus === 'buffering' || this._isBufferingHandshake) return;
-      if (typeof state === 'undefined' || !state.isPlaying) return;
+    // --- TRACK SANITIZATION (ZERO LEAKAGE OF MACHINE-BOUND URLS) ---
 
-      // 4-second stabilization grace window after track start or resume:
-      // allows the audio element to ramp up currentTime without premature seeking/restarts
-      if (Date.now() - (this._playbackStartTime || 0) < 4000) {
+    sanitizeTrack(song) {
+      if (!song || typeof song !== 'object') return null;
+      return {
+        id: String(song.id || '').substring(0, 128),
+        title: String(song.title || 'Unknown Track').substring(0, 200),
+        artist: String(song.artist || 'Unknown Artist').substring(0, 200),
+        album: String(song.album || song.albumName || '').substring(0, 200),
+        thumbnail: String(song.thumbnail || '').substring(0, 500),
+        duration: String(song.duration || '3:00').substring(0, 16),
+        platform: String(song.platform || 'youtube').substring(0, 32)
+      };
+    },
+
+    // --- ROOM CREATION (HOST) ---
+
+    async createJam() {
+      if (typeof fbDb === 'undefined' || !fbDb) {
+        this._showToast('Firebase connection is offline');
         return;
       }
 
+      try {
+        await this.ensureAuth();
+        await this.calibrateClockOffset(3);
+
+        const { username, avatar } = this.getUserInfo();
+        const code = this.generateRoomCode();
+        const now = Date.now();
+
+        const currentTrack = (typeof state !== 'undefined' && state.currentSong)
+          ? this.sanitizeTrack(state.currentSong)
+          : null;
+        const rawQueue = (typeof state !== 'undefined' && Array.isArray(state.playQueue))
+          ? state.playQueue
+          : [];
+        const sanitizedQueue = rawQueue.slice(0, 100).map(t => this.sanitizeTrack(t)).filter(Boolean);
+        const queueIdx = (typeof state !== 'undefined' && typeof state.currentQueueIndex === 'number')
+          ? state.currentQueueIndex
+          : 0;
+        const isPlaying = (typeof state !== 'undefined' && !!state.isPlaying);
+        const playbackPos = (typeof state !== 'undefined' && state.playbackPosition)
+          ? state.playbackPosition
+          : 0;
+
+        const myMemberObj = {
+          id: this._myParticipantId,
+          name: username,
+          avatar: avatar,
+          isHost: true,
+          joinedAt: now,
+          lastSeen: now
+        };
+
+        const initialPlayback = {
+          trackRef: currentTrack,
+          status: isPlaying ? 'playing' : 'paused',
+          positionMs: Math.round(playbackPos * 1000),
+          anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+          seq: 1,
+          updatedBy: this._myParticipantId
+        };
+
+        const roomPayload = {
+          jamId: code,
+          hostId: this._myParticipantId,
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          expiresAt: now + ROOM_EXPIRY_MS,
+          controlMode: 'everyone',
+          memberCount: 1,
+          members: {
+            [this._myParticipantId]: myMemberObj
+          },
+          playback: initialPlayback,
+          queue: sanitizedQueue,
+          currentQueueIndex: queueIdx,
+          lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+        };
+
+        this._showToast('Creating Jam room...');
+        await fbDb.collection('jams').doc(code).set(roomPayload);
+
+        this.isActive = true;
+        this.isHost = true;
+        this.jamCode = code;
+        this.hostId = this._myParticipantId;
+        this.controlMode = 'everyone';
+        this.participants = [myMemberObj];
+        this.currentPlayback = initialPlayback;
+        this.sharedQueue = sanitizedQueue;
+        this.currentQueueIndex = queueIdx;
+        this._lastAppliedSeq = 1;
+        this._myLastWrittenSeq = 1;
+
+        // In Jam mode, disable autonomous local DJ timer so it never fights shared state transitions
+        if (typeof state !== 'undefined') {
+          this._savedDjTransitionEnabled = state.djTransitionEnabled;
+          state.djTransitionEnabled = false;
+        }
+
+        this.startRealtimeListener(code);
+        this.startHeartbeat(code);
+        this.startDriftCorrection();
+        this.startClockSyncTimer();
+        this.updatePillUI();
+        this.renderJamModal();
+
+        this._showToast(`Jam Session ${code} active!`);
+      } catch (err) {
+        console.error('[AetherJam] Error creating jam:', err);
+        this.resetState();
+        this._showToast('Failed to create Jam: ' + (err.message || 'Check network'));
+      }
+    },
+
+    // --- JOIN JAM ROOM (GUEST) ---
+
+    async joinJam(rawCode) {
+      if (!rawCode) return;
+      let code = rawCode.trim().toUpperCase();
+      if (code.startsWith('JAM-')) {
+        code = code.substring(4);
+      } else if (code.startsWith('JAM') && code.length > 8) {
+        code = code.substring(3);
+      }
+      code = code.replace(/[^A-Z0-9]/g, '');
+      if (code.length < 8) {
+        this._showToast('Jam code must be at least 8 characters');
+        return;
+      }
+
+      if (typeof fbDb === 'undefined' || !fbDb) {
+        this._showToast('Firebase connection is offline');
+        return;
+      }
+
+      try {
+        this._showToast('Connecting to Jam...');
+        await this.ensureAuth();
+        await this.calibrateClockOffset(3);
+
+        const docRef = fbDb.collection('jams').doc(code);
+        const snapshot = await docRef.get();
+
+        if (!snapshot.exists) {
+          this._showToast(`Jam room "${code}" not found`);
+          return;
+        }
+
+        const data = snapshot.data();
+        if (data.status === 'ended') {
+          this._showToast('This Jam session has ended.');
+          return;
+        }
+
+        // Check member cap
+        const existingMembers = data.members ? Object.values(data.members) : [];
+        if (existingMembers.length >= MAX_MEMBERS && !data.members[this._myParticipantId]) {
+          this._showToast(`Room is full (max ${MAX_MEMBERS} listeners)`);
+          return;
+        }
+
+        const { username, avatar } = this.getUserInfo();
+        const now = Date.now();
+        const myMemberObj = {
+          id: this._myParticipantId,
+          name: username,
+          avatar: avatar,
+          isHost: (data.hostId === this._myParticipantId),
+          joinedAt: now,
+          lastSeen: now
+        };
+
+        // GUEST DOES NOT WRITE PLAYBACK OR QUEUE. The leader keeps playing untouched!
+        await docRef.update({
+          [`members.${this._myParticipantId}`]: myMemberObj,
+          memberCount: firebase.firestore.FieldValue.increment(1)
+        });
+
+        this.isActive = true;
+        this.isHost = (data.hostId === this._myParticipantId);
+        this.jamCode = code;
+        this.hostId = data.hostId;
+        this.controlMode = data.controlMode || 'everyone';
+        this.participants = [...existingMembers.filter(m => m.id !== this._myParticipantId), myMemberObj];
+
+        // Disable local DJ transition timer in Jam mode
+        if (typeof state !== 'undefined') {
+          this._savedDjTransitionEnabled = state.djTransitionEnabled;
+          state.djTransitionEnabled = false;
+        }
+
+        this.startRealtimeListener(code);
+        this.startHeartbeat(code);
+        this.startDriftCorrection();
+        this.startClockSyncTimer();
+        this.updatePillUI();
+        this.renderJamModal();
+
+        // Synchronize local player to the live room timeline
+        this.applyRemoteUpdate(data, true);
+
+        const hostName = (data.members && data.members[data.hostId] && data.members[data.hostId].name) || 'Host';
+        this._showToast(`Joined Jam ${code}! Listening with ${hostName}`);
+      } catch (err) {
+        console.error('[AetherJam] Error joining jam:', err);
+        this.resetState();
+        this._showToast('Could not join Jam: ' + (err.message || 'Check network'));
+      }
+    },
+
+    // --- LEAVE / END JAM ROOM ---
+
+    async leaveJam(endForEveryone = false) {
+      if (!this.isActive || !this.jamCode) return;
+      const code = this.jamCode;
+      const wasHost = this.isHost;
+
+      if (wasHost && endForEveryone) {
+        await this.endJam();
+        return;
+      }
+
+      this.cleanup();
+
+      try {
+        if (typeof fbDb !== 'undefined' && fbDb) {
+          const docRef = fbDb.collection('jams').doc(code);
+          await fbDb.runTransaction(async (transaction) => {
+            const doc = await transaction.get(docRef);
+            if (!doc.exists) return;
+            const data = doc.data();
+            const members = { ...(data.members || {}) };
+            delete members[this._myParticipantId];
+
+            const remaining = Object.values(members);
+            if (remaining.length === 0) {
+              // Delete empty room
+              transaction.delete(docRef);
+              return;
+            }
+
+            const updatePayload = {
+              members: members,
+              memberCount: remaining.length
+            };
+
+            // Host Handover: If host leaves, promote next member by joinedAt
+            if (wasHost || data.hostId === this._myParticipantId) {
+              remaining.sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0));
+              const newHost = remaining[0];
+              newHost.isHost = true;
+              members[newHost.id] = newHost;
+              updatePayload.hostId = newHost.id;
+            }
+
+            transaction.update(docRef, updatePayload);
+          });
+        }
+      } catch (err) {
+        console.warn('[AetherJam] Error during leave:', err);
+      }
+
+      this.resetState();
+      this.updatePillUI();
+      this.renderJamModal();
+      this._showToast('Left Jam session');
+    },
+
+    async endJam() {
+      if (!this.jamCode) return;
+      const code = this.jamCode;
+
+      try {
+        if (typeof fbDb !== 'undefined' && fbDb) {
+          await fbDb.collection('jams').doc(code).update({
+            status: 'ended',
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        }
+      } catch (err) {
+        console.warn('[AetherJam] Error ending jam:', err);
+      }
+
+      this.cleanup();
+      this.resetState();
+      this.updatePillUI();
+      this.renderJamModal();
+      this._showToast('Jam session ended');
+    },
+
+    // --- REALTIME FIRESTORE LISTENER ---
+
+    startRealtimeListener(code) {
+      this.stopRealtimeListener();
+      if (typeof fbDb === 'undefined' || !fbDb) return;
+
+      const docRef = fbDb.collection('jams').doc(code);
+      this._unsubscribe = docRef.onSnapshot((doc) => {
+        if (!doc.exists) {
+          this._showToast('Jam room was closed');
+          this.leaveJam();
+          return;
+        }
+
+        const data = doc.data();
+        if (!data) return;
+
+        if (data.status === 'ended') {
+          this._showToast('Jam room ended by the host');
+          this.leaveJam();
+          return;
+        }
+
+        // Update participants list
+        if (data.members && typeof data.members === 'object') {
+          const now = Date.now();
+          this.participants = Object.values(data.members).filter(p => (now - (p.lastSeen || 0)) < MEMBER_STALE_THRESHOLD_MS);
+          this.updatePillUI();
+          this.updateParticipantsUI();
+        }
+
+        // Host promotion check: did I become host?
+        if (data.hostId && data.hostId === this._myParticipantId && !this.isHost) {
+          this.isHost = true;
+          this.hostId = this._myParticipantId;
+          this._showToast('You are now the Jam Room Host!');
+          this.renderJamModal();
+        } else if (data.hostId) {
+          this.hostId = data.hostId;
+        }
+
+        if (data.controlMode) {
+          this.controlMode = data.controlMode;
+        }
+
+        // Monotonic seq check: ignore older or duplicate snapshots
+        if (data.playback) {
+          const incomingSeq = typeof data.playback.seq === 'number' ? data.playback.seq : 0;
+          if (incomingSeq < this._lastAppliedSeq) {
+            return; // Ignore stale sequence
+          }
+
+          const isEcho = (data.playback.updatedBy === this._myParticipantId && incomingSeq === this._myLastWrittenSeq);
+
+          // Authoritative state update: always store latest resolved playback, sequence and queue
+          this._lastAppliedSeq = incomingSeq;
+          this.currentPlayback = data.playback;
+          if (Array.isArray(data.queue)) {
+            this.sharedQueue = data.queue;
+          }
+          if (typeof data.currentQueueIndex === 'number') {
+            this.currentQueueIndex = data.currentQueueIndex;
+          }
+
+          // Echo filter: ignore snapshot echo resulting from this client's own write (already applied locally)
+          if (isEcho) {
+            return;
+          }
+        }
+
+        // Apply remote update to local player
+        this.applyRemoteUpdate(data, false);
+      }, (err) => {
+        console.warn('[AetherJam] Snapshot error:', err);
+      });
+    },
+
+    stopRealtimeListener() {
+      if (this._unsubscribe) {
+        this._unsubscribe();
+        this._unsubscribe = null;
+      }
+    },
+
+    // --- APPLY REMOTE UPDATE ---
+
+    applyRemoteUpdate(data, isInitial = false) {
+      if (!data || !data.playback) return;
+      const playback = data.playback;
+      this._isApplyingRemote = true;
+
+      try {
+        const incomingSeq = typeof playback.seq === 'number' ? playback.seq : 0;
+        this._lastAppliedSeq = incomingSeq;
+        this.currentPlayback = playback;
+
+        // 1. Synchronize Shared Queue
+        if (Array.isArray(data.queue)) {
+          this.sharedQueue = data.queue;
+          if (typeof state !== 'undefined') {
+            const currentIds = (state.playQueue || []).map(t => t.id).join(',');
+            const remoteIds = data.queue.map(t => t.id).join(',');
+            if (currentIds !== remoteIds || isInitial) {
+              if (window.AetherPlayer && typeof window.AetherPlayer.setQueue === 'function') {
+                window.AetherPlayer.setQueue(data.queue);
+              } else {
+                state.playQueue = data.queue;
+                if (typeof renderQueueUI === 'function') renderQueueUI();
+              }
+            }
+          }
+        }
+
+        if (typeof data.currentQueueIndex === 'number') {
+          this.currentQueueIndex = data.currentQueueIndex;
+        }
+
+        // 2. Compute live expected position using calibrated server time
+        const estimatedServerNow = this.getEstimatedServerTime();
+        const expectedSec = this.computeExpectedPosition(playback, estimatedServerNow);
+        const remoteSong = playback.trackRef;
+        const localSong = (typeof state !== 'undefined') ? state.currentSong : null;
+        const isDifferentSong = remoteSong && (!localSong || localSong.id !== remoteSong.id);
+        const isRemotePlaying = (playback.status === 'playing');
+
+        // 3. Track Change Handling
+        if (isDifferentSong || (isInitial && remoteSong)) {
+          console.log('[AetherJam] Remote track change to:', remoteSong.title, 'at', expectedSec.toFixed(2), 'status:', playback.status);
+          this._isBuffering = true;
+
+          const qIdx = typeof data.currentQueueIndex === 'number' ? data.currentQueueIndex : 0;
+
+          if (!isRemotePlaying) {
+            // Paused: load without auto-playing
+            if (window.AetherPlayer && typeof window.AetherPlayer.loadPausedTrack === 'function') {
+              window.AetherPlayer.loadPausedTrack(remoteSong, qIdx, expectedSec);
+            } else if (window.AetherPlayer && typeof window.AetherPlayer.playTrack === 'function') {
+              window.AetherPlayer.playTrack(remoteSong, qIdx, expectedSec);
+              setTimeout(() => { this.executePlaybackPause(); }, 60);
+            }
+            this._showToast(`Paused: ${remoteSong.title}`);
+          } else {
+            // Playing: load and prepare load-delay compensation
+            const startLoadTime = Date.now();
+            if (window.AetherPlayer && typeof window.AetherPlayer.playTrack === 'function') {
+              window.AetherPlayer.playTrack(remoteSong, qIdx, expectedSec);
+            } else if (typeof playSong === 'function') {
+              playSong(remoteSong, qIdx);
+            }
+
+            // Clean up any pending buffer listeners from earlier track changes
+            if (this._onReadyCleanup) {
+              this._onReadyCleanup();
+              this._onReadyCleanup = null;
+            }
+
+            // Once buffered (trackready), recompute position at that exact instant to compensate for load delay
+            const onReadyCompensation = () => {
+              const bufferDurationMs = Date.now() - startLoadTime;
+              const liveServerTime = this.getEstimatedServerTime();
+              const liveExpectedSec = this.computeExpectedPosition(playback, liveServerTime);
+              const currentLocalSec = this.getLocalCurrentTime();
+              const drift = Math.abs(currentLocalSec - liveExpectedSec);
+
+              console.log(`[AetherJam] Buffering finished in ${bufferDurationMs}ms. Target: ${liveExpectedSec.toFixed(2)}s, actual: ${currentLocalSec.toFixed(2)}s`);
+
+              if (drift > 0.15) {
+                this.executeSeek(liveExpectedSec);
+              }
+              this._isBuffering = false;
+              this._onReadyCleanup = null;
+            };
+
+            window.addEventListener('aether:trackready', onReadyCompensation, { once: true });
+            this._onReadyCleanup = () => {
+              window.removeEventListener('aether:trackready', onReadyCompensation);
+              this._isBuffering = false;
+            };
+            setTimeout(() => {
+              if (this._isBuffering) {
+                this._isBuffering = false;
+              }
+            }, 4000); // safety fallback
+
+            this._showToast(`Now playing: ${remoteSong.title}`);
+            this.verifyAutoplay();
+          }
+          return;
+        }
+
+        // 4. Play / Pause Synchronization
+        const isLocalPlaying = (typeof state !== 'undefined') ? !!state.isPlaying : false;
+
+        if (isRemotePlaying && !isLocalPlaying) {
+          console.log('[AetherJam] Remote resumed playback at', expectedSec.toFixed(2));
+          this.executeSeek(expectedSec);
+          this.executePlaybackResume();
+          this._showToast('Playback resumed');
+        } else if (!isRemotePlaying && isLocalPlaying) {
+          console.log('[AetherJam] Remote paused playback at', expectedSec.toFixed(2));
+          this.executeSeek(expectedSec);
+          this.executePlaybackPause();
+          this._restorePlaybackRate();
+          this._showToast('Playback paused');
+        } else if (isRemotePlaying && isLocalPlaying) {
+          // Both playing: check for severe desync (>1.5s)
+          const currentLocalSec = this.getLocalCurrentTime();
+          const drift = Math.abs(currentLocalSec - expectedSec);
+          if (drift > 1.5) {
+            console.log(`[AetherJam] Desync detected (${drift.toFixed(2)}s) -> seeking to ${expectedSec.toFixed(2)}s`);
+            this.executeSeek(expectedSec);
+          }
+        } else if (!isRemotePlaying && !isLocalPlaying) {
+          // Both paused: sync playhead position if remote user seeks while paused
+          const currentLocalSec = this.getLocalCurrentTime();
+          const drift = Math.abs(currentLocalSec - expectedSec);
+          if (drift > 0.2) {
+            console.log(`[AetherJam] Paused seek detected (${currentLocalSec.toFixed(2)}s -> ${expectedSec.toFixed(2)}s)`);
+            this.executeSeek(expectedSec);
+          }
+        }
+      } catch (err) {
+        console.warn('[AetherJam] Error applying remote update:', err);
+      } finally {
+        setTimeout(() => {
+          this._isApplyingRemote = false;
+        }, 400);
+      }
+    },
+
+    // --- OUTBOUND BROADCAST ACTIONS (TRANSACTIONS WITH MONOTONIC SEQ) ---
+
+    async broadcastPlay(song, positionSec) {
+      if (!this.isActive || !this.canControl() || !this.jamCode) return;
+      const targetPos = typeof positionSec === 'number' ? positionSec : this.getLocalCurrentTime();
+      const posMs = Math.round(targetPos * 1000);
+
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+          const newSeq = currentSeq + 1;
+          this._myLastWrittenSeq = newSeq;
+          this._lastAppliedSeq = newSeq;
+
+          const newPlayback = {
+            trackRef: (data.playback && data.playback.trackRef) || (song ? this.sanitizeTrack(song) : null),
+            status: 'playing',
+            positionMs: posMs,
+            anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+            seq: newSeq,
+            updatedBy: this._myParticipantId
+          };
+
+          transaction.update(docRef, {
+            playback: newPlayback,
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        });
+        console.log('[AetherJam] Broadcast PLAY event at', targetPos.toFixed(2));
+      } catch (err) {
+        console.warn('[AetherJam] Broadcast play error:', err);
+      }
+    },
+
+    async broadcastPause(positionSec) {
+      if (!this.isActive || !this.canControl() || !this.jamCode) return;
+      const targetPos = typeof positionSec === 'number' ? positionSec : this.getLocalCurrentTime();
+      const posMs = Math.round(targetPos * 1000);
+
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+          const newSeq = currentSeq + 1;
+          this._myLastWrittenSeq = newSeq;
+          this._lastAppliedSeq = newSeq;
+
+          const newPlayback = {
+            trackRef: data.playback ? data.playback.trackRef : null,
+            status: 'paused',
+            positionMs: posMs,
+            anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+            seq: newSeq,
+            updatedBy: this._myParticipantId
+          };
+
+          transaction.update(docRef, {
+            playback: newPlayback,
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        });
+        console.log('[AetherJam] Broadcast PAUSE event at', targetPos.toFixed(2));
+      } catch (err) {
+        console.warn('[AetherJam] Broadcast pause error:', err);
+      }
+    },
+
+    async broadcastSeek(positionSec) {
+      if (!this.isActive || !this.canControl() || !this.jamCode) return;
+      const posMs = Math.round(positionSec * 1000);
+
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+          const newSeq = currentSeq + 1;
+          this._myLastWrittenSeq = newSeq;
+          this._lastAppliedSeq = newSeq;
+
+          const prevStatus = (data.playback && data.playback.status) || 'playing';
+          const newPlayback = {
+            trackRef: data.playback ? data.playback.trackRef : null,
+            status: prevStatus,
+            positionMs: posMs,
+            anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+            seq: newSeq,
+            updatedBy: this._myParticipantId
+          };
+
+          transaction.update(docRef, {
+            playback: newPlayback,
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        });
+        console.log('[AetherJam] Broadcast SEEK event to', positionSec.toFixed(2));
+      } catch (err) {
+        console.warn('[AetherJam] Broadcast seek error:', err);
+      }
+    },
+
+    async broadcastTrackChange(song, queueIndex) {
+      if (!this.isActive || !this.canControl() || !this.jamCode) return;
+      const sanitizedSong = this.sanitizeTrack(song);
+      if (!sanitizedSong) return;
+
+      const rawQueue = (typeof state !== 'undefined' && Array.isArray(state.playQueue)) ? state.playQueue : [];
+      const sanitizedQueue = rawQueue.slice(0, 100).map(t => this.sanitizeTrack(t)).filter(Boolean);
+
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+          const newSeq = currentSeq + 1;
+          this._myLastWrittenSeq = newSeq;
+          this._lastAppliedSeq = newSeq;
+
+          const newPlayback = {
+            trackRef: sanitizedSong,
+            status: 'playing',
+            positionMs: 0,
+            anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+            seq: newSeq,
+            updatedBy: this._myParticipantId
+          };
+
+          transaction.update(docRef, {
+            currentQueueIndex: queueIndex || 0,
+            playback: newPlayback,
+            queue: sanitizedQueue,
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        });
+        console.log('[AetherJam] Broadcast TRACK CHANGE:', sanitizedSong.title);
+      } catch (err) {
+        console.warn('[AetherJam] Broadcast track change error:', err);
+      }
+    },
+
+    // --- SINGLE-WRITER TRACK ADVANCE (AT NATURAL TRACK END) ---
+
+    isDesignatedAdvanceLeader() {
+      if (!this.isActive || !this.participants || this.participants.length === 0) return false;
       const now = Date.now();
-      const hostNow = now - (this._clockOffset || 0);
-      const elapsed = Math.max(0, (hostNow - this.serverTimestamp) / 1000);
-      const expected = this.trackOffset + elapsed;
-      const current = state.playbackPosition || 0;
-      const drift = current - expected; // positive: Guest ahead, negative: Guest behind
+      const active = this.participants.filter(p => (now - (p.lastSeen || 0)) < MEMBER_STALE_THRESHOLD_MS);
+      if (active.length === 0) return true;
+
+      const activeHost = active.find(p => p.id === this.hostId);
+      if (activeHost) {
+        return (this._myParticipantId === this.hostId);
+      }
+      // If host is absent, lowest active member id is elected leader
+      const sortedIds = active.map(p => p.id).sort();
+      return (this._myParticipantId === sortedIds[0]);
+    },
+
+    async advanceTrackOnEnd(endedSongId) {
+      if (!this.isActive || !this.jamCode) return;
+      if (!this.isDesignatedAdvanceLeader()) {
+        console.log('[AetherJam] Not designated queue advance leader; waiting for leader update');
+        return;
+      }
+
+      console.log('[AetherJam] Designated leader advancing queue in transaction...');
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          // If track already advanced, do not advance twice!
+          if (data.playback && data.playback.trackRef && data.playback.trackRef.id !== endedSongId) {
+            console.log('[AetherJam] Track already advanced by another event; skipping advance');
+            return;
+          }
+
+          const queue = Array.isArray(data.queue) ? data.queue : [];
+          const nextIdx = (typeof data.currentQueueIndex === 'number' ? data.currentQueueIndex : 0) + 1;
+
+          if (nextIdx < queue.length) {
+            const nextTrack = queue[nextIdx];
+            const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+            const newSeq = currentSeq + 1;
+            this._myLastWrittenSeq = newSeq;
+            this._lastAppliedSeq = newSeq;
+
+            transaction.update(docRef, {
+              currentQueueIndex: nextIdx,
+              playback: {
+                trackRef: nextTrack,
+                status: 'playing',
+                positionMs: 0,
+                anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+                seq: newSeq,
+                updatedBy: this._myParticipantId
+              },
+              lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            console.log('[AetherJam] Leader advanced queue to index:', nextIdx, nextTrack.title);
+          } else {
+            // Queue ended
+            const currentSeq = (data.playback && typeof data.playback.seq === 'number') ? data.playback.seq : 0;
+            const newSeq = currentSeq + 1;
+            this._myLastWrittenSeq = newSeq;
+            this._lastAppliedSeq = newSeq;
+
+            transaction.update(docRef, {
+              playback: {
+                trackRef: data.playback ? data.playback.trackRef : null,
+                status: 'paused',
+                positionMs: 0,
+                anchorTime: firebase.firestore.FieldValue.serverTimestamp(),
+                seq: newSeq,
+                updatedBy: this._myParticipantId
+              },
+              lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+            });
+          }
+        });
+      } catch (err) {
+        console.warn('[AetherJam] Error advancing track on end:', err);
+      }
+    },
+
+    // --- SHARED QUEUE SYNCHRONIZATION (ADD, REMOVE, REORDER) ---
+
+    async broadcastQueue(newQueue, newIndex) {
+      if (!this.isActive || !this.canControl() || !this.jamCode) return;
+      if (!Array.isArray(newQueue)) return;
+      const sanitized = newQueue.slice(0, 100).map(t => this.sanitizeTrack(t)).filter(Boolean);
+      const idx = typeof newIndex === 'number' ? newIndex : this.currentQueueIndex;
+
+      try {
+        const docRef = fbDb.collection('jams').doc(this.jamCode);
+        await fbDb.runTransaction(async (transaction) => {
+          const doc = await transaction.get(docRef);
+          if (!doc.exists) return;
+          const data = doc.data();
+          if (data.status === 'ended') return;
+
+          transaction.update(docRef, {
+            queue: sanitized,
+            currentQueueIndex: Math.min(idx, Math.max(0, sanitized.length - 1)),
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+          });
+        });
+        this.sharedQueue = sanitized;
+        this.currentQueueIndex = idx;
+      } catch (err) {
+        console.warn('[AetherJam] Error broadcasting queue:', err);
+      }
+    },
+
+    async addToQueue(track) {
+      const sanitized = this.sanitizeTrack(track);
+      if (!sanitized) return;
+      const newQueue = [...(this.sharedQueue || []), sanitized].slice(0, 100);
+      await this.broadcastQueue(newQueue, this.currentQueueIndex);
+      this._showToast(`Added to Jam queue: ${sanitized.title}`);
+    },
+
+    async removeFromQueue(index) {
+      if (!Array.isArray(this.sharedQueue) || index < 0 || index >= this.sharedQueue.length) return;
+      const newQueue = [...this.sharedQueue];
+      const removed = newQueue.splice(index, 1)[0];
+      let newIdx = this.currentQueueIndex;
+      if (index < this.currentQueueIndex) {
+        newIdx = Math.max(0, this.currentQueueIndex - 1);
+      }
+      await this.broadcastQueue(newQueue, newIdx);
+      if (removed) {
+        this._showToast(`Removed from Jam queue: ${removed.title}`);
+      }
+    },
+
+    async reorderQueue(fromIndex, toIndex) {
+      if (!Array.isArray(this.sharedQueue)) return;
+      if (fromIndex < 0 || fromIndex >= this.sharedQueue.length) return;
+      if (toIndex < 0 || toIndex >= this.sharedQueue.length) return;
+      const newQueue = [...this.sharedQueue];
+      const [item] = newQueue.splice(fromIndex, 1);
+      newQueue.splice(toIndex, 0, item);
+      await this.broadcastQueue(newQueue, this.currentQueueIndex);
+    },
+
+    // --- CONTINUOUS DRIFT CORRECTION ---
+
+    checkDrift() {
+      if (!this.isActive || !this.currentPlayback) return { action: 'none', drift: 0, absDrift: 0 };
+      if (this._isApplyingRemote || this._isBuffering || this._isSeeking || this._isTransitioning) {
+        return { action: 'paused', drift: 0, absDrift: 0 };
+      }
+      if (this.currentPlayback.status !== 'playing') {
+        return { action: 'paused', drift: 0, absDrift: 0 };
+      }
+
+      const estimatedServerNow = this.getEstimatedServerTime();
+      const expectedSec = this.computeExpectedPosition(this.currentPlayback, estimatedServerNow);
+      const currentSec = this.getLocalCurrentTime();
+      const drift = currentSec - expectedSec; // > 0: ahead; < 0: behind
       const absDrift = Math.abs(drift);
+      const audio = this.getAudioElement();
 
-      const audio = window.AetherAudioEngine && window.AetherAudioEngine.audioElement;
-
-      if (absDrift <= 0.25) {
-        // In tight sync: maintain normal 1.0x playback rate
+      // 1. Tight sync: under 150ms -> perfect, keep rate 1.0
+      if (absDrift < 0.15) {
         if (audio && audio.playbackRate !== 1.0) {
           audio.playbackRate = 1.0;
         }
-      } else if (absDrift > 0.25 && absDrift <= 1.8 && state.duration && expected < state.duration - 2) {
-        // Mild drift: gently adjust playbackRate by ±4% to seamlessly catch up or wait WITHOUT seeking or restarting audio
+        this._syncStatus = 'in_sync';
+        this._consecutiveDriftCount = 0;
+        this.updateSyncIndicatorUI();
+        return { action: 'none', drift, absDrift };
+      }
+
+      // 2. Mild drift: 150ms to 1.5s -> gentle rate nudge (0.97x to 1.03x)
+      if (absDrift >= 0.15 && absDrift <= 1.5) {
+        this._syncStatus = 'syncing';
+        this.updateSyncIndicatorUI();
         if (audio) {
-          if (drift < -0.25) {
-            // Guest is slightly behind: speed up slightly by 4% to close the gap
-            if (audio.playbackRate !== 1.04) {
-              console.log(`[AetherJam] Smooth micro-sync: Guest is ${absDrift.toFixed(2)}s behind -> speed 1.04x`);
-              audio.playbackRate = 1.04;
+          if (drift < 0) {
+            // Local audio behind -> gently speed up by 3%
+            if (audio.playbackRate !== 1.03) {
+              audio.playbackRate = 1.03;
+              console.log(`[AetherJam] Drift nudge: Behind by ${absDrift.toFixed(2)}s -> rate 1.03x`);
             }
-          } else if (drift > 0.25) {
-            // Guest is slightly ahead: slow down slightly by 4% to let Host catch up
-            if (audio.playbackRate !== 0.96) {
-              console.log(`[AetherJam] Smooth micro-sync: Guest is ${absDrift.toFixed(2)}s ahead -> speed 0.96x`);
-              audio.playbackRate = 0.96;
+            return { action: 'nudge_up', drift, absDrift };
+          } else {
+            // Local audio ahead -> gently slow down by 3%
+            if (audio.playbackRate !== 0.97) {
+              audio.playbackRate = 0.97;
+              console.log(`[AetherJam] Drift nudge: Ahead by ${absDrift.toFixed(2)}s -> rate 0.97x`);
             }
+            return { action: 'nudge_down', drift, absDrift };
           }
         }
-      } else if (absDrift > 1.8 && state.duration && expected < state.duration - 2) {
-        // Severe desync (e.g. manual scrub or prolonged buffer freeze): hard seek to expected
-        console.log(`[AetherJam] Hard drift recovery (${absDrift.toFixed(2)}s drift) -> seeking to ${expected.toFixed(2)}s`);
-        if (audio && audio.playbackRate !== 1.0) audio.playbackRate = 1.0;
-        this.executeSeek(expected);
-        this._playbackStartTime = Date.now(); // Reset stabilization window
+        return { action: 'syncing', drift, absDrift };
       }
-    }, 1500);
-  },
 
-  stopDriftCorrection() {
-    if (this._driftCheckTimer) {
-      clearInterval(this._driftCheckTimer);
-      this._driftCheckTimer = null;
-    }
-  },
-
-  // --- UI EVENT LISTENERS & RENDERING ---
-
-  setupUIEventListeners() {
-    // Intercept track clicks and playback controls in capture phase when listening-only guest tries to change music
-    const trackSelector = '.song-row, .search-result-item, .search-track-item, .track-item, .song-card, .queue-item, .queue-row, .vibe-card, .vibe-track-card, .quick-recent-card, .quick-mix-card, .playlist-card, .artist-top-track-row, .top-track-item, .history-item, .rec-track-item, .recommendation-card, .album-track-row, [data-song-id]';
-    const controlSelector = '#playerPlayPause, #btnPlayPause, #playPauseBtn, #btnNext, #btnPrev, #mobileNpPlayPause, #mobileNpNext, #mobileNpPrev, #playerTimeline, #mobileNpTimeline, #btnShuffle, #btnRepeat';
-
-    document.addEventListener('click', (e) => {
-      if (this.isActive) {
-        this._lastUserClickTime = Date.now();
-        this._isNaturalTrackEnd = false;
-      }
-      if (!this.isActive || this.canControl()) return;
-
-      const trackEl = e.target.closest(trackSelector);
-      if (trackEl) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (typeof showToast === 'function') {
-          showToast('Controls locked: Only the Host can change music');
+      // 3. Severe desync: > 1.5s -> hard seek
+      if (absDrift > 1.5) {
+        console.log(`[AetherJam] Severe drift desync (${absDrift.toFixed(2)}s) -> seeking to ${expectedSec.toFixed(2)}s`);
+        this._restorePlaybackRate();
+        this.executeSeek(expectedSec);
+        this._consecutiveDriftCount++;
+        if (this._consecutiveDriftCount >= 2) {
+          this._syncStatus = 'desync';
+          this.updateSyncIndicatorUI();
         }
-        return;
+        return { action: 'hard_seek', drift, absDrift };
       }
 
-      const controlEl = e.target.closest(controlSelector);
-      if (controlEl) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (typeof showToast === 'function') {
-          showToast('Controls locked: Only the Host can manage playback');
-        }
-        return;
-      }
-    }, true); // Capture phase intercepts BEFORE child listeners run
+      return { action: 'none', drift, absDrift };
+    },
 
-    // Intercept timeline scrubbing in capture phase
-    document.addEventListener('input', (e) => {
-      if (this.isActive) {
-        this._lastUserClickTime = Date.now();
+    startDriftCorrection() {
+      this.stopDriftCorrection();
+      this._driftCheckTimer = setInterval(() => {
+        this.checkDrift();
+      }, DRIFT_CHECK_INTERVAL_MS);
+    },
+
+    stopDriftCorrection() {
+      if (this._driftCheckTimer) {
+        clearInterval(this._driftCheckTimer);
+        this._driftCheckTimer = null;
       }
-      if (!this.isActive || this.canControl()) return;
-      if (e.target && (e.target.id === 'playerTimeline' || e.target.id === 'mobileNpTimeline')) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (typeof state !== 'undefined' && state.duration) {
-          e.target.value = ((this.trackOffset || 0) / state.duration) * 100;
+      this._restorePlaybackRate();
+    },
+
+    resync() {
+      if (!this.isActive || !this.currentPlayback) return;
+      this._restorePlaybackRate();
+
+      const remoteSong = this.currentPlayback.trackRef;
+      const localSong = (typeof state !== 'undefined') ? state.currentSong : null;
+      const audio = this.getAudioElement();
+      const needsReload = remoteSong && (!localSong || localSong.id !== remoteSong.id || !audio || !audio.src || (audio.error != null));
+
+      if (needsReload) {
+        console.log('[AetherJam] Resync: reloading remote track');
+        this.applyRemoteUpdate({
+          playback: this.currentPlayback,
+          queue: this.sharedQueue,
+          currentQueueIndex: this.currentQueueIndex
+        }, true);
+      } else {
+        const estimatedServerNow = this.getEstimatedServerTime();
+        const expectedSec = this.computeExpectedPosition(this.currentPlayback, estimatedServerNow);
+        this.executeSeek(expectedSec);
+        if (this.currentPlayback.status === 'playing') {
+          this.executePlaybackResume();
         }
       }
-    }, true);
 
-    // Intercept spacebar hotkey for play/pause toggle
-    document.addEventListener('keydown', (e) => {
-      if (this.isActive) {
-        this._lastUserClickTime = Date.now();
+      this._syncStatus = 'in_sync';
+      this._consecutiveDriftCount = 0;
+      this.updateSyncIndicatorUI();
+      this._showToast('Resynced to Jam playback');
+    },
+
+    _restorePlaybackRate() {
+      const audio = this.getAudioElement();
+      if (audio && audio.playbackRate !== 1.0) {
+        audio.playbackRate = 1.0;
       }
-      if (!this.isActive || this.canControl()) return;
-      if (e.code === 'Space' && (e.target === document.body || e.target.id === 'app')) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (typeof showToast === 'function') {
-          showToast('Controls locked: Only the Host can manage playback');
-        }
-      }
-    }, true);
+    },
 
-    // Top bar header Jam button
-    const btnHeaderJam = document.getElementById('btnHeaderJam');
-    if (btnHeaderJam) {
-      btnHeaderJam.addEventListener('click', () => {
-        this.openJamModal();
-      });
-    }
+    // --- HEARTBEAT & HOST HANDOVER ---
 
-    // Modal close button
-    const btnCloseJam = document.getElementById('btnCloseJamModal');
-    if (btnCloseJam) {
-      btnCloseJam.addEventListener('click', () => {
-        this.closeJamModal();
-      });
-    }
-
-    // Modal background click
-    const modalJam = document.getElementById('modalJamSession');
-    if (modalJam) {
-      modalJam.addEventListener('click', (e) => {
-        if (e.target === modalJam) this.closeJamModal();
-      });
-    }
-
-    // Start Jam Button
-    const btnStart = document.getElementById('btnStartJamSession');
-    if (btnStart) {
-      btnStart.addEventListener('click', () => {
-        this.createJam();
-      });
-    }
-
-    // Join Jam Button
-    const btnJoin = document.getElementById('btnJoinJamSession');
-    const inputCode = document.getElementById('inputJamCode');
-    if (btnJoin && inputCode) {
-      btnJoin.addEventListener('click', () => {
-        this.joinJam(inputCode.value);
-      });
-      inputCode.addEventListener('keyup', (e) => {
-        if (e.key === 'Enter') this.joinJam(inputCode.value);
-      });
-    }
-
-    // Copy Code Button
-    const btnCopyCode = document.getElementById('btnCopyJamCode');
-    if (btnCopyCode) {
-      btnCopyCode.addEventListener('click', () => {
-        if (this.jamCode) {
-          navigator.clipboard.writeText(this.jamCode).then(() => {
-            if (typeof showToast === 'function') showToast(`Copied ${this.jamCode}`);
-          });
-        }
-      });
-    }
-
-    // Copy Link Button
-    const btnCopyLink = document.getElementById('btnCopyJamLink');
-    if (btnCopyLink) {
-      btnCopyLink.addEventListener('click', () => {
-        if (this.jamCode) {
-          const url = `${window.location.origin}${window.location.pathname}?jam=${this.jamCode}`;
-          navigator.clipboard.writeText(url).then(() => {
-            if (typeof showToast === 'function') showToast('Copied Jam Invite Link!');
-          });
-        }
-      });
-    }
-
-    // Leave Button
-    const btnLeave = document.getElementById('btnLeaveJamSession');
-    if (btnLeave) {
-      btnLeave.addEventListener('click', () => {
-        this.leaveJam();
-      });
-    }
-
-    // Host Controls Only Toggle
-    const toggleHostOnly = document.getElementById('toggleJamHostOnly');
-    if (toggleHostOnly) {
-      toggleHostOnly.addEventListener('change', async (e) => {
-        if (!this.isHost || !this.jamCode) return;
-        const newMode = e.target.checked ? 'host_only' : 'everyone';
-        this.controlMode = newMode;
+    startHeartbeat(code) {
+      this.stopHeartbeat();
+      this._heartbeatTimer = setInterval(async () => {
+        if (!this.isActive || !this.jamCode || typeof fbDb === 'undefined' || !fbDb) return;
         try {
-          if (typeof fbDb !== 'undefined' && fbDb) {
-            await fbDb.collection('jam_sessions').doc(this.jamCode).update({
-              controlMode: newMode,
-              lastUpdated: Date.now()
+          const now = Date.now();
+          const docRef = fbDb.collection('jams').doc(code);
+          const snap = await docRef.get();
+          if (!snap.exists) return;
+          const data = snap.data();
+          if (data.status === 'ended') return;
+
+          // Check if room expired
+          if (data.expiresAt && now > data.expiresAt) {
+            console.log('[AetherJam] Room expired; closing room');
+            this.leaveJam();
+            return;
+          }
+
+          // Update self ping
+          await docRef.update({
+            [`members.${this._myParticipantId}.lastSeen`]: now
+          });
+
+          // Check stale members
+          const members = data.members || {};
+          const staleIds = Object.keys(members).filter(id => (now - (members[id].lastSeen || 0)) >= MEMBER_STALE_THRESHOLD_MS);
+
+          // If Host is stale, trigger handover to lowest active member
+          const hostIsStale = staleIds.includes(data.hostId);
+          if (hostIsStale) {
+            const activeIds = Object.keys(members).filter(id => !staleIds.includes(id)).sort();
+            if (activeIds.length > 0 && activeIds[0] === this._myParticipantId) {
+              console.log('[AetherJam] Host is stale; claiming host role via handover');
+              const updates = {
+                hostId: this._myParticipantId,
+                [`members.${this._myParticipantId}.isHost`]: true,
+                [`members.${data.hostId}`]: firebase.firestore.FieldValue.delete()
+              };
+              await docRef.update(updates);
+            }
+          }
+
+          // If I am host, prune stale members
+          if (this.isHost && staleIds.length > 0) {
+            const updates = {};
+            staleIds.forEach(sid => {
+              if (sid !== this._myParticipantId) {
+                updates[`members.${sid}`] = firebase.firestore.FieldValue.delete();
+              }
+            });
+            if (Object.keys(updates).length > 0) {
+              await docRef.update(updates);
+            }
+          }
+        } catch (err) {
+          console.warn('[AetherJam] Heartbeat update error:', err);
+        }
+      }, HEARTBEAT_INTERVAL_MS);
+    },
+
+    stopHeartbeat() {
+      if (this._heartbeatTimer) {
+        clearInterval(this._heartbeatTimer);
+        this._heartbeatTimer = null;
+      }
+    },
+
+    startClockSyncTimer() {
+      this.stopClockSyncTimer();
+      this._clockSyncTimer = setInterval(() => {
+        if (this.isActive) {
+          this.calibrateClockOffset(2);
+        }
+      }, CLOCK_SYNC_INTERVAL_MS);
+    },
+
+    stopClockSyncTimer() {
+      if (this._clockSyncTimer) {
+        clearInterval(this._clockSyncTimer);
+        this._clockSyncTimer = null;
+      }
+    },
+
+    // --- EVENT HOOKS ---
+
+    setupPlayerEventListeners() {
+      // 1. Play / Pause
+      window.addEventListener('aether:playbackstate', (e) => {
+        if (!this.isActive || this._isApplyingRemote || this._isPreviewActive) return;
+        const { isPlaying, position } = e.detail || {};
+        const pos = typeof position === 'number' ? position : this.getLocalCurrentTime();
+
+        if (isPlaying) {
+          this.broadcastPlay(typeof state !== 'undefined' ? state.currentSong : null, pos);
+        } else {
+          this.broadcastPause(pos);
+        }
+      });
+
+      // 2. Track Change
+      window.addEventListener('aether:trackchange', (e) => {
+        if (!this.isActive || this._isApplyingRemote || this._isPreviewActive) return;
+        const { song, index, isNaturalEnd } = e.detail || {};
+        if (!song) return;
+
+        if (isNaturalEnd) {
+          if (this.isDesignatedAdvanceLeader()) {
+            this.advanceTrackOnEnd(song.id);
+          }
+          return;
+        }
+
+        // Natural track completion guard: non-leaders must not broadcast automatic track changes
+        const isNearEnd = (typeof state !== 'undefined' && state.duration > 0 && Math.abs((state.playbackPosition || 0) - state.duration) < 2.5);
+        if (isNearEnd && !this.isDesignatedAdvanceLeader()) {
+          console.log('[AetherJam] Non-leader suppressed local auto-advance track change');
+          return;
+        }
+
+        this.broadcastTrackChange(song, index || 0);
+      });
+
+      // 3. User Seek (debounced to scrubber release)
+      window.addEventListener('aether:seek', (e) => {
+        if (!this.isActive || this._isApplyingRemote || this._isPreviewActive) return;
+        const { position } = e.detail || {};
+        if (typeof position === 'number') {
+          clearTimeout(this._seekDebounceTimer);
+          this._seekDebounceTimer = setTimeout(() => {
+            this.broadcastSeek(position);
+          }, 100);
+        }
+      });
+
+      // 4. Preview Protection
+      window.addEventListener('aether:previewstate', (e) => {
+        this._isPreviewActive = !!(e.detail && e.detail.active);
+      });
+    },
+
+    setupAudioEngineHooks() {
+      const hook = () => {
+        const audio = this.getAudioElement();
+        if (audio && !audio._jamHooked) {
+          audio._jamHooked = true;
+
+          // Natural track completion (leader election enforces single writer)
+          audio.addEventListener('ended', () => {
+            if (this.isActive && !this._isApplyingRemote && !this._isPreviewActive) {
+              if (this.isDesignatedAdvanceLeader()) {
+                const currentId = (this.currentPlayback && this.currentPlayback.trackRef)
+                  ? this.currentPlayback.trackRef.id
+                  : (typeof state !== 'undefined' && state.currentSong ? state.currentSong.id : null);
+                if (currentId) {
+                  this.advanceTrackOnEnd(currentId);
+                }
+              }
+            }
+          });
+
+          // Audio error handler
+          audio.addEventListener('error', () => {
+            if (this.isActive) {
+              this._showToast('Audio stream error. Click Resync to retry.');
+              this._syncStatus = 'desync';
+              this.updateSyncIndicatorUI();
+            }
+          });
+
+          if (this._hookInterval) {
+            clearInterval(this._hookInterval);
+            this._hookInterval = null;
+          }
+        }
+      };
+
+      hook();
+      const audio = this.getAudioElement();
+      if (!audio || !audio._jamHooked) {
+        this._hookInterval = setInterval(hook, 2000);
+      }
+    },
+
+    // --- LOCAL EXECUTION HELPERS ---
+
+    getLocalCurrentTime() {
+      const audio = this.getAudioElement();
+      if (audio && typeof audio.currentTime === 'number') return audio.currentTime;
+      if (typeof state !== 'undefined' && typeof state.playbackPosition === 'number') return state.playbackPosition;
+      return 0;
+    },
+
+    getAudioElement() {
+      return (window.AetherAudioEngine && window.AetherAudioEngine.audioElement) ||
+             (typeof activeAudio !== 'undefined' ? activeAudio : null);
+    },
+
+    executeSeek(seconds) {
+      const prev = this._isApplyingRemote;
+      this._isApplyingRemote = true;
+      this._isSeeking = true;
+      try {
+        if (window.AetherPlayer && typeof window.AetherPlayer.seek === 'function') {
+          window.AetherPlayer.seek(seconds);
+        } else if (typeof state !== 'undefined' && state.duration && typeof seekToPercentage === 'function') {
+          seekToPercentage(seconds / state.duration);
+        }
+      } finally {
+        setTimeout(() => {
+          this._isApplyingRemote = prev;
+          this._isSeeking = false;
+        }, 300);
+      }
+    },
+
+    executePlaybackResume() {
+      const prev = this._isApplyingRemote;
+      this._isApplyingRemote = true;
+      try {
+        if (window.AetherPlayer && typeof window.AetherPlayer.resume === 'function') {
+          window.AetherPlayer.resume();
+        } else if (typeof togglePlayPause === 'function') {
+          togglePlayPause();
+        }
+      } finally {
+        setTimeout(() => { this._isApplyingRemote = prev; }, 300);
+      }
+    },
+
+    executePlaybackPause() {
+      const prev = this._isApplyingRemote;
+      this._isApplyingRemote = true;
+      try {
+        if (window.AetherPlayer && typeof window.AetherPlayer.pause === 'function') {
+          window.AetherPlayer.pause();
+        } else if (typeof togglePlayPause === 'function') {
+          togglePlayPause();
+        }
+      } finally {
+        setTimeout(() => { this._isApplyingRemote = prev; }, 300);
+      }
+    },
+
+    // --- AUTOPLAY UNLOCK BANNER ---
+
+    verifyAutoplay() {
+      setTimeout(() => {
+        const isSuspended = window.AetherAudioEngine && window.AetherAudioEngine.ctx && window.AetherAudioEngine.ctx.state === 'suspended';
+        const audio = this.getAudioElement();
+        const isBlocked = this.currentPlayback && this.currentPlayback.status === 'playing' && (
+          (audio && audio.paused) ||
+          (typeof state !== 'undefined' && !state.isPlaying)
+        );
+
+        if (isSuspended || isBlocked) {
+          this.showAutoplayBanner();
+        } else {
+          this.hideAutoplayBanner();
+        }
+      }, 1000);
+    },
+
+    showAutoplayBanner() {
+      let banner = document.getElementById('jamAutoplayBanner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'jamAutoplayBanner';
+        banner.className = 'jam-autoplay-banner';
+        banner.innerHTML = `
+          <div class="jam-autoplay-content">
+            <span class="jam-autoplay-icon">🔊</span>
+            <span>Audio paused by browser policy. Tap to sync audio with Jam room</span>
+            <button class="btn btn-sm btn-primary" id="btnJamTapToSync">Tap to Join</button>
+          </div>
+        `;
+        document.body.appendChild(banner);
+        banner.querySelector('#btnJamTapToSync').addEventListener('click', async () => {
+          if (window.AetherAudioEngine && window.AetherAudioEngine.ctx && window.AetherAudioEngine.ctx.state === 'suspended') {
+            await window.AetherAudioEngine.ctx.resume().catch(() => {});
+          }
+          const audio = this.getAudioElement();
+          if (audio) {
+            try { await audio.play(); } catch (e) {}
+          }
+          this.executePlaybackResume();
+          if (this.currentPlayback) {
+            const liveExpected = this.computeExpectedPosition(this.currentPlayback, this.getEstimatedServerTime());
+            this.executeSeek(liveExpected);
+          }
+          this.hideAutoplayBanner();
+        });
+      }
+      banner.style.display = 'flex';
+    },
+
+    hideAutoplayBanner() {
+      const banner = document.getElementById('jamAutoplayBanner');
+      if (banner) banner.style.display = 'none';
+    },
+
+    // --- CLEANUP & RESET ---
+
+    cleanup() {
+      this.stopRealtimeListener();
+      this.stopHeartbeat();
+      this.stopDriftCorrection();
+      this.stopClockSyncTimer();
+      this.hideAutoplayBanner();
+      clearTimeout(this._seekDebounceTimer);
+      if (this._onReadyCleanup) {
+        this._onReadyCleanup();
+        this._onReadyCleanup = null;
+      }
+      if (this._hookInterval) {
+        clearInterval(this._hookInterval);
+        this._hookInterval = null;
+      }
+
+      this._restorePlaybackRate();
+
+      // Restore saved local DJ transition setting
+      if (this._savedDjTransitionEnabled !== null && typeof state !== 'undefined') {
+        state.djTransitionEnabled = this._savedDjTransitionEnabled;
+        this._savedDjTransitionEnabled = null;
+      }
+    },
+
+    resetState() {
+      this.isActive = false;
+      this.isHost = false;
+      this.jamCode = null;
+      this.hostId = null;
+      this.participants = [];
+      this.currentPlayback = null;
+      this.sharedQueue = [];
+      this.currentQueueIndex = 0;
+      this._lastAppliedSeq = 0;
+      this._myLastWrittenSeq = 0;
+      this._isApplyingRemote = false;
+      this._isBuffering = false;
+      this._isSeeking = false;
+      this._isTransitioning = false;
+      this._syncStatus = 'in_sync';
+      this._consecutiveDriftCount = 0;
+    },
+
+    // --- UI EVENT LISTENERS & RENDERING ---
+
+    setupUIEventListeners() {
+      // Top bar header Jam button
+      const btnHeaderJam = document.getElementById('btnHeaderJam');
+      if (btnHeaderJam) {
+        btnHeaderJam.addEventListener('click', () => {
+          this.openJamModal();
+        });
+      }
+
+      // Modal close button
+      const btnCloseJam = document.getElementById('btnCloseJamModal');
+      if (btnCloseJam) {
+        btnCloseJam.addEventListener('click', () => {
+          this.closeJamModal();
+        });
+      }
+
+      // Modal background click
+      const modalJam = document.getElementById('modalJamSession');
+      if (modalJam) {
+        modalJam.addEventListener('click', (e) => {
+          if (e.target === modalJam) this.closeJamModal();
+        });
+      }
+
+      // Start Jam Button
+      const btnStart = document.getElementById('btnStartJamSession');
+      if (btnStart) {
+        btnStart.addEventListener('click', () => {
+          this.createJam();
+        });
+      }
+
+      // Join Jam Button & Input
+      const btnJoin = document.getElementById('btnJoinJamSession');
+      const inputCode = document.getElementById('inputJamCode');
+      if (btnJoin && inputCode) {
+        btnJoin.addEventListener('click', () => {
+          this.joinJam(inputCode.value);
+        });
+        inputCode.addEventListener('keyup', (e) => {
+          if (e.key === 'Enter') this.joinJam(inputCode.value);
+        });
+      }
+
+      // Copy Code Button
+      const btnCopyCode = document.getElementById('btnCopyJamCode');
+      if (btnCopyCode) {
+        btnCopyCode.addEventListener('click', () => {
+          if (this.jamCode) {
+            navigator.clipboard.writeText(this.jamCode).then(() => {
+              this._showToast(`Copied code: ${this.jamCode}`);
             });
           }
-        } catch (err) {}
-      });
-    }
-  },
-
-  openJamModal() {
-    const modal = document.getElementById('modalJamSession');
-    if (modal) {
-      modal.classList.add('active');
-      modal.style.display = 'flex';
-      this.renderJamModal();
-    }
-  },
-
-  closeJamModal() {
-    const modal = document.getElementById('modalJamSession');
-    if (modal) {
-      modal.classList.remove('active');
-      modal.style.display = 'none';
-    }
-  },
-
-  renderJamModal() {
-    const idleView = document.getElementById('jamViewIdle');
-    const activeView = document.getElementById('jamViewActive');
-    const displayCode = document.getElementById('jamActiveCodeDisplay');
-    const toggleHost = document.getElementById('toggleJamHostOnly');
-
-    if (!this.isActive) {
-      if (idleView) idleView.style.display = 'block';
-      if (activeView) activeView.style.display = 'none';
-    } else {
-      if (idleView) idleView.style.display = 'none';
-      if (activeView) activeView.style.display = 'block';
-      if (displayCode) displayCode.textContent = this.jamCode || 'JAM-XXXX';
-      if (toggleHost) {
-        toggleHost.checked = (this.controlMode === 'host_only');
-        toggleHost.disabled = !this.isHost;
-      }
-      this.updateParticipantsUI();
-      this.renderQrCode();
-    }
-  },
-
-  renderQrCode() {
-    const qrContainer = document.getElementById('jamQrContainer');
-    if (!qrContainer || !this.jamCode) return;
-    qrContainer.innerHTML = '';
-
-    const url = `${window.location.origin}${window.location.pathname}?jam=${this.jamCode}`;
-    if (typeof QRCode !== 'undefined') {
-      try {
-        new QRCode(qrContainer, {
-          text: url,
-          width: 140,
-          height: 140,
-          colorDark: '#0f0c1c',   // Dark QR squares
-          colorLight: '#ffffff',  // Crisp white background
-          correctLevel: QRCode.CorrectLevel.M
         });
-      } catch (e) {
-        console.warn('[AetherJam] QR code render failed:', e);
+      }
+
+      // Copy Invite Link Button
+      const btnCopyLink = document.getElementById('btnCopyJamLink');
+      if (btnCopyLink) {
+        btnCopyLink.addEventListener('click', () => {
+          if (this.jamCode) {
+            const url = `${window.location.origin}${window.location.pathname}?jam=${this.jamCode}`;
+            navigator.clipboard.writeText(url).then(() => {
+              this._showToast('Copied Jam Invite Link!');
+            });
+          }
+        });
+      }
+
+      // Leave Button
+      const btnLeave = document.getElementById('btnLeaveJamSession');
+      if (btnLeave) {
+        btnLeave.addEventListener('click', () => {
+          this.leaveJam(false);
+        });
+      }
+
+      // End Jam Button (Host only)
+      const btnEnd = document.getElementById('btnEndJamSession');
+      if (btnEnd) {
+        btnEnd.addEventListener('click', () => {
+          if (confirm('End this Jam Session for all listeners?')) {
+            this.leaveJam(true);
+          }
+        });
+      }
+
+      // Resync Button
+      const btnResync = document.getElementById('btnJamResync');
+      if (btnResync) {
+        btnResync.addEventListener('click', () => {
+          this.resync();
+        });
+      }
+
+      // Permissions Toggle
+      const toggleHostOnly = document.getElementById('toggleJamHostOnly');
+      if (toggleHostOnly) {
+        toggleHostOnly.addEventListener('change', async (e) => {
+          if (!this.isHost || !this.jamCode) return;
+          const newMode = e.target.checked ? 'host_only' : 'everyone';
+          this.controlMode = newMode;
+          try {
+            if (typeof fbDb !== 'undefined' && fbDb) {
+              await fbDb.collection('jams').doc(this.jamCode).update({
+                controlMode: newMode,
+                lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+              });
+            }
+          } catch (err) {}
+        });
+      }
+    },
+
+    openJamModal() {
+      const modal = document.getElementById('modalJamSession');
+      if (modal) {
+        modal.classList.add('active');
+        modal.style.display = 'flex';
+        this.renderJamModal();
+      }
+    },
+
+    closeJamModal() {
+      const modal = document.getElementById('modalJamSession');
+      if (modal) {
+        modal.classList.remove('active');
+        modal.style.display = 'none';
+      }
+    },
+
+    renderJamModal() {
+      const idleView = document.getElementById('jamViewIdle');
+      const activeView = document.getElementById('jamViewActive');
+      const displayCode = document.getElementById('jamActiveCodeDisplay');
+      const toggleHost = document.getElementById('toggleJamHostOnly');
+      const btnEnd = document.getElementById('btnEndJamSession');
+
+      if (!this.isActive) {
+        if (idleView) idleView.style.display = 'block';
+        if (activeView) activeView.style.display = 'none';
+      } else {
+        if (idleView) idleView.style.display = 'none';
+        if (activeView) activeView.style.display = 'block';
+        if (displayCode) displayCode.textContent = this.jamCode || 'JAM-XXXXXXXX';
+        if (toggleHost) {
+          toggleHost.checked = (this.controlMode === 'host_only');
+          toggleHost.disabled = !this.isHost;
+        }
+        if (btnEnd) {
+          btnEnd.style.display = this.isHost ? 'inline-flex' : 'none';
+        }
+        this.updateParticipantsUI();
+        this.renderQrCode();
+        this.updateSyncIndicatorUI();
+      }
+    },
+
+    renderQrCode() {
+      const qrContainer = document.getElementById('jamQrContainer');
+      if (!qrContainer || !this.jamCode) return;
+      qrContainer.innerHTML = '';
+
+      const url = `${window.location.origin}${window.location.pathname}?jam=${this.jamCode}`;
+      if (typeof QRCode !== 'undefined') {
+        try {
+          new QRCode(qrContainer, {
+            text: url,
+            width: 140,
+            height: 140,
+            colorDark: '#0f0c1c',
+            colorLight: '#ffffff',
+            correctLevel: QRCode.CorrectLevel.M
+          });
+        } catch (e) {
+          console.warn('[AetherJam] QR render failed:', e);
+        }
+      }
+    },
+
+    updatePillUI() {
+      const pill = document.getElementById('btnHeaderJam');
+      const txt = document.getElementById('txtHeaderJam');
+      const playerIndicator = document.getElementById('playerJamIndicator');
+
+      if (!pill) return;
+      if (this.isActive) {
+        pill.classList.add('jam-active');
+        const count = this.participants.length || 1;
+        if (txt) txt.textContent = `Jam (${count})`;
+        if (playerIndicator) {
+          playerIndicator.style.display = 'inline-flex';
+          playerIndicator.textContent = `Jam • ${count} in sync`;
+        }
+      } else {
+        pill.classList.remove('jam-active');
+        if (txt) txt.textContent = 'Jam';
+        if (playerIndicator) {
+          playerIndicator.style.display = 'none';
+        }
+      }
+    },
+
+    updateSyncIndicatorUI() {
+      const countBadge = document.getElementById('jamListenerCountBadge');
+      if (countBadge) {
+        const count = this.participants.length || 1;
+        let syncText = 'In sync';
+        if (this._syncStatus === 'syncing') syncText = 'Syncing...';
+        if (this._syncStatus === 'desync') syncText = 'Drift detected (Tap Resync)';
+
+        countBadge.textContent = `${count} Listener${count > 1 ? 's' : ''} • ${syncText}`;
+      }
+    },
+
+    updateParticipantsUI() {
+      const list = document.getElementById('jamParticipantsList');
+      if (!list) return;
+
+      list.innerHTML = '';
+      this.participants.forEach(p => {
+        const row = document.createElement('div');
+        row.className = 'jam-participant-row';
+
+        const isMe = (p.id === this._myParticipantId);
+        const nameText = escapeHtml(p.name || 'Friend') + (isMe ? ' (You)' : '');
+        const roleText = p.isHost ? 'Host' : 'Guest';
+        const safeAvatar = sanitizeAvatarUrl(p.avatar);
+        const avatarHtml = safeAvatar
+          ? `<img src="${escapeHtml(safeAvatar)}" alt="" onerror="this.style.display='none'">`
+          : `<div class="jam-avatar-letter">${escapeHtml((p.name || 'M').charAt(0).toUpperCase())}</div>`;
+
+        row.innerHTML = `
+          <div class="jam-participant-info">
+            <div class="jam-participant-avatar">${avatarHtml}</div>
+            <div>
+              <span class="jam-participant-name">${nameText}</span>
+              <span class="jam-participant-role">${roleText}</span>
+            </div>
+          </div>
+        `;
+        list.appendChild(row);
+      });
+    },
+
+    checkUrlForJamInvite() {
+      try {
+        if (typeof window === 'undefined' || !window.location) return;
+        const params = new URLSearchParams(window.location.search);
+        const jamParam = params.get('jam');
+        if (jamParam) {
+          setTimeout(() => {
+            this.joinJam(jamParam);
+          }, 800);
+        }
+      } catch (e) {}
+    },
+
+    _showToast(msg) {
+      const now = Date.now();
+      if (msg === this._lastToastMessage && (now - this._lastToastTime < 2500)) return;
+      this._lastToastMessage = msg;
+      this._lastToastTime = now;
+      if (typeof showToast === 'function') {
+        showToast(msg);
       }
     }
-  },
+  };
 
-  updatePillUI() {
-    const pill = document.getElementById('btnHeaderJam');
-    const txt = document.getElementById('txtHeaderJam');
-    const playerIndicator = document.getElementById('playerJamIndicator');
+  root.AetherJam = AetherJam;
+  if (typeof window !== 'undefined') window.AetherJam = AetherJam;
+  if (typeof globalThis !== 'undefined') globalThis.AetherJam = AetherJam;
 
-    if (!pill) return;
-    if (this.isActive) {
-      pill.classList.add('jam-active');
-      const count = this.participants.length || 1;
-      if (txt) txt.textContent = `Jam (${count})`;
-      if (playerIndicator) {
-        playerIndicator.style.display = 'inline-flex';
-        playerIndicator.textContent = `Jam • ${count} in sync`;
-      }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = AetherJam;
+  }
+
+  // Auto-initialize in browser
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => AetherJam.init());
     } else {
-      pill.classList.remove('jam-active');
-      if (txt) txt.textContent = 'Jam';
-      if (playerIndicator) {
-        playerIndicator.style.display = 'none';
-      }
-    }
-  },
-
-  updateParticipantsUI() {
-    const list = document.getElementById('jamParticipantsList');
-    const countBadge = document.getElementById('jamListenerCountBadge');
-    if (countBadge) {
-      const c = this.participants.length || 1;
-      countBadge.textContent = `${c} Listener${c > 1 ? 's' : ''}`;
-    }
-    if (!list) return;
-
-    list.innerHTML = '';
-    this.participants.forEach(p => {
-      const row = document.createElement('div');
-      row.className = 'jam-participant-row';
-
-      const isMe = (p.id === this._myParticipantId);
-      const nameText = (p.name || 'Friend') + (isMe ? ' (You)' : '');
-      const roleText = p.isHost ? 'Host' : 'Guest';
-      const statusIcon = p.ready ? '🟢 Ready' : '🟡 Syncing';
-
-      row.innerHTML = `
-        <div class="jam-participant-info">
-          <div class="jam-participant-avatar">
-            ${p.avatar ? `<img src="${p.avatar}" alt="">` : `<div class="jam-avatar-letter">${(p.name || 'M').charAt(0).toUpperCase()}</div>`}
-          </div>
-          <div>
-            <span class="jam-participant-name">${nameText}</span>
-            <span class="jam-participant-role">${roleText} • <span class="jam-ready-tag">${statusIcon}</span></span>
-          </div>
-        </div>
-      `;
-      list.appendChild(row);
-    });
-  },
-
-  checkUrlForJamInvite() {
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const jamParam = params.get('jam');
-      if (jamParam) {
-        setTimeout(() => {
-          this.joinJam(jamParam);
-        }, 800);
-      }
-    } catch (e) {}
-  },
-
-  _showSyncToast(msg) {
-    const now = Date.now();
-    if (msg === this._lastToastMessage && (now - this._lastToastTime < 3000)) return;
-    this._lastToastMessage = msg;
-    this._lastToastTime = now;
-    if (typeof showToast === 'function') {
-      showToast(msg);
+      AetherJam.init();
     }
   }
-};
-
-// Auto-initialize when script loads
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => window.AetherJam.init());
-} else {
-  window.AetherJam.init();
-}
+})(typeof window !== 'undefined' ? window : global);

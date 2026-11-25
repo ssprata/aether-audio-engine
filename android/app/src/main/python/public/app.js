@@ -14,6 +14,125 @@ try {
   console.warn("Visibility override failed:", e);
 }
 
+// CSRF & User-Session Isolation Hook for API calls
+let _aetherUserId = '';
+try {
+  if (typeof localStorage !== 'undefined') {
+    _aetherUserId = localStorage.getItem('aether_user_id') || '';
+    if (!_aetherUserId) {
+      _aetherUserId = 'u_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+      localStorage.setItem('aether_user_id', _aetherUserId);
+    }
+  }
+} catch (e) {}
+
+if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+  const _origFetch = window.fetch;
+
+  function _createMergedHeaders(primary, secondary) {
+    if (typeof Headers !== 'undefined') {
+      const h = new Headers();
+      const add = (source) => {
+        if (!source) return;
+        if (source instanceof Headers) {
+          source.forEach((val, key) => h.set(key, val));
+        } else if (Array.isArray(source)) {
+          source.forEach(([k, v]) => h.set(k, v));
+        } else if (typeof source === 'object') {
+          for (const k in source) {
+            if (Object.prototype.hasOwnProperty.call(source, k)) {
+              h.set(k, source[k]);
+            }
+          }
+        }
+      };
+      add(primary);
+      add(secondary);
+      if (!h.has('X-Requested-With')) h.set('X-Requested-With', 'XMLHttpRequest');
+      if (_aetherUserId && !h.has('X-User-Id')) h.set('X-User-Id', _aetherUserId);
+      return h;
+    }
+
+    const obj = {};
+    const addObj = (source) => {
+      if (!source) return;
+      if (Array.isArray(source)) {
+        source.forEach(([k, v]) => { obj[k] = v; });
+      } else if (typeof source === 'object') {
+        for (const k in source) {
+          if (Object.prototype.hasOwnProperty.call(source, k)) {
+            obj[k] = source[k];
+          }
+        }
+      }
+    };
+    addObj(primary);
+    addObj(secondary);
+    let hasReq = false;
+    let hasUser = false;
+    for (const k in obj) {
+      const l = k.toLowerCase();
+      if (l === 'x-requested-with') hasReq = true;
+      if (l === 'x-user-id') hasUser = true;
+    }
+    if (!hasReq) obj['X-Requested-With'] = 'XMLHttpRequest';
+    if (_aetherUserId && !hasUser) obj['X-User-Id'] = _aetherUserId;
+    return obj;
+  }
+
+  window.fetch = function(input, init) {
+    let isInternal = false;
+    try {
+      const origin = (window.location && window.location.origin)
+        ? window.location.origin
+        : (window.location && window.location.protocol && window.location.host)
+          ? (window.location.protocol + '//' + window.location.host)
+          : '';
+
+      if (origin && origin !== 'null') {
+        let urlStr = '';
+        if (typeof input === 'string') {
+          urlStr = input;
+        } else if (input instanceof URL) {
+          urlStr = input.href;
+        } else if (typeof Request !== 'undefined' && input instanceof Request) {
+          urlStr = input.url;
+        } else if (input && typeof input.url === 'string') {
+          urlStr = input.url;
+        } else if (input && typeof input.href === 'string') {
+          urlStr = input.href;
+        }
+
+        if (urlStr) {
+          const parsed = new URL(urlStr, origin);
+          isInternal = (parsed.origin === origin) && (parsed.protocol === 'http:' || parsed.protocol === 'https:');
+        }
+      }
+    } catch (e) {
+      isInternal = false;
+    }
+
+    if (!isInternal) {
+      return _origFetch.apply(this, arguments);
+    }
+
+    const isRequest = (typeof Request !== 'undefined' && input instanceof Request) ||
+                      (input && typeof input === 'object' && typeof input.url === 'string' && input.headers);
+
+    if (isRequest) {
+      const newInit = init ? Object.assign({}, init) : {};
+      newInit.credentials = newInit.credentials || input.credentials || 'same-origin';
+      newInit.headers = _createMergedHeaders(input.headers, newInit.headers);
+      return _origFetch.call(this, input, newInit);
+    }
+
+    const newInit = init ? Object.assign({}, init) : {};
+    newInit.credentials = newInit.credentials || 'same-origin';
+    newInit.headers = _createMergedHeaders(newInit.headers, null);
+    return _origFetch.call(this, input, newInit);
+  };
+}
+
 // Battery & Background Power Saver
 let isAppVisible = true;
 window.setAppVisibilityState = function(visible) {
@@ -102,7 +221,10 @@ let state = {
   isExecutingTransition: false,
   djTransitionEnabled: localStorage.getItem('aether_dj_transition_enabled') !== 'false',
   djTransitionSettings: { bars: 8, curveType: 'bass_swap', durationSeconds: 16 },
-  masterEqSettings: { low: 0, mid: 0, high: 0, preset: 'flat' }
+  masterEqSettings: { low: 0, mid: 0, high: 0, preset: 'flat' },
+  exploration: 0.5,
+  skippedTrackIds: new Set(),
+  skippedArtists: new Set()
 };
 
 // Player Reference variables
@@ -619,24 +741,30 @@ const AetherPreviewController = {
       return;
     }
 
-    // Stop existing preview cleanly
+    // Stop previous audio element cleanly without bouncing ducking
     if (this.activePreviewUrl) {
-      this.stopPreview();
+      try {
+        this.audio.pause();
+        this.audio.removeAttribute('src');
+        this.audio.load();
+      } catch (e) {}
     }
 
     this.activePreviewUrl = previewUrl;
     this.activeTrackMeta = trackMeta;
 
-    // Duck main player volume smoothly if currently playing
+    // Duck main player volume smoothly if currently playing (only if not already ducked)
     if (state.isPlaying && AetherAudioEngine && AetherAudioEngine.masterGain && AetherAudioEngine.ctx) {
       try {
         const now = AetherAudioEngine.ctx.currentTime;
-        const currentVol = (state.isMuted ? 0 : (state.volume || 70)) / 100;
-        this.savedMainVolume = currentVol;
-        const ducked = Math.max(0.01, currentVol * 0.15);
-        AetherAudioEngine.masterGain.gain.cancelScheduledValues(now);
-        AetherAudioEngine.masterGain.gain.setTargetAtTime(ducked, now, 0.1);
-        this.isDucked = true;
+        if (!this.isDucked) {
+          const currentVol = (state.isMuted ? 0 : (state.volume || 70)) / 100;
+          this.savedMainVolume = currentVol;
+          const ducked = Math.max(0.01, currentVol * 0.15);
+          AetherAudioEngine.masterGain.gain.cancelScheduledValues(now);
+          AetherAudioEngine.masterGain.gain.setTargetAtTime(ducked, now, 0.1);
+          this.isDucked = true;
+        }
       } catch (e) {}
     }
 
@@ -693,6 +821,14 @@ const AetherPreviewController = {
     }
   }
 };
+
+if (typeof window !== 'undefined') {
+  window.state = state;
+  window.AetherAudioEngine = AetherAudioEngine;
+  window.AetherPlaybackStateMachine = AetherPlaybackStateMachine;
+  window.AetherPreviewController = AetherPreviewController;
+  window.PlaybackState = PlaybackState;
+}
 
 // ============================================================================
 // AETHER AUDIO PERSISTENCE & DUAL EQUALIZER SYSTEM (v2.0.0)
@@ -3492,10 +3628,17 @@ async function loadServerSettings() {
       const config = await response.json();
 
       // 1. Spotify Config
-      state.spotifyConfigured = (config.spotifyClientId && config.spotifyClientSecret);
-      state._rawSpotifySecret = config.spotifyClientSecret || '';
+      state.spotifyConfigured = Boolean(config.spotifyClientId && (config.spotifyClientSecretConfigured || config.spotifyClientSecret));
+      state._rawSpotifySecret = (config.spotifyClientSecret && !config.spotifyClientSecret.includes('•')) ? config.spotifyClientSecret : '';
       document.getElementById('spotifyClientId').value = config.spotifyClientId || '';
-      document.getElementById('spotifyClientSecret').value = config.spotifyClientSecret ? '••••••••••••••••' : '';
+      document.getElementById('spotifyClientSecret').value = (config.spotifyClientSecretConfigured || config.spotifyClientSecret) ? '••••••••••••••••' : '';
+      if (document.getElementById('lastfmApiKey')) {
+        document.getElementById('lastfmApiKey').value = (config.lastfmApiKeyConfigured || config.lastfmApiKey) ? '••••••••••••••••' : '';
+      }
+      if (document.getElementById('listenbrainzUsername')) {
+        document.getElementById('listenbrainzUsername').value = config.listenbrainzUsername || '';
+      }
+      checkSpotifyPKCEStatus();
 
       // 2. Profile Info
       if (config.username) {
@@ -3748,6 +3891,123 @@ function setupSidebarResizers() {
       window.addEventListener('mouseup', onMouseUp, true);
     });
   }
+}
+
+async function checkSpotifyPKCEStatus() {
+  try {
+    const res = await fetch('/api/spotify/pkce/status');
+    if (res.ok) {
+      const data = await res.json();
+      const statusEl = document.getElementById('spotifyPkceStatus');
+      const btn = document.getElementById('btnSpotifyPkce');
+      if (statusEl && btn) {
+        if (data.authenticated) {
+          statusEl.innerHTML = '<span style="color:#1db954;">✓ Spotify PKCE Connected (Private playlists enabled)</span>';
+          btn.textContent = 'Reconnect Spotify (PKCE)';
+        } else {
+          statusEl.textContent = 'Not connected. Needed for private playlists.';
+          btn.textContent = 'Connect Spotify Account (PKCE)';
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+async function loginSpotifyPKCE() {
+  const configRes = await fetch('/api/settings');
+  let clientId = '';
+  if (configRes.ok) {
+    const conf = await configRes.json();
+    clientId = conf.spotifyClientId || '';
+  }
+  if (!clientId) {
+    const modalInput = document.getElementById('spotifyClientId');
+    clientId = modalInput ? modalInput.value.trim() : '';
+  }
+  if (!clientId) {
+    showToast('Please enter your Spotify Client ID first and save.');
+    return;
+  }
+
+  const hostname = (typeof window !== 'undefined' && window.location) ? window.location.hostname : '';
+  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname.startsWith('127.');
+  const isHttps = (typeof window !== 'undefined' && window.location) ? (window.location.protocol === 'https:') : false;
+
+  if (!isLoopback && !isHttps) {
+    showToast('Spotify PKCE requires local access (127.0.0.1) or an HTTPS domain/tunnel.');
+    if (typeof alert === 'function') {
+      alert('Spotify PKCE Remote Access Notice:\n\nSpotify OAuth strictly requires either:\n1. A local loopback address (http://127.0.0.1:PORT) on the host PC, or\n2. A secure HTTPS connection with a registered domain/tunnel (e.g., Cloudflare Tunnel, ngrok, Tailscale Funnel).\n\nDirect remote HTTP access cannot complete Spotify login because non-loopback redirect URIs must use HTTPS per Spotify developer policies.');
+    }
+    return;
+  }
+
+  function generateRandomString(length) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+    let result = '';
+    for (let i = 0; i < length; i++) {
+      result += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return result;
+  }
+
+  const verifier = generateRandomString(64);
+  const oauthState = generateRandomString(32);
+  try {
+    localStorage.setItem('spotify_pkce_verifier', verifier);
+  } catch (e) {}
+
+  try {
+    await fetch('/api/spotify/pkce/verifier', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: oauthState, verifier: verifier })
+    });
+  } catch (e) {}
+
+  async function sha256(plain) {
+    if (window.crypto && window.crypto.subtle) {
+      const encoder = new TextEncoder();
+      const data = encoder.encode(plain);
+      return window.crypto.subtle.digest('SHA-256', data);
+    }
+    throw new Error('Web Cryptography API unavailable');
+  }
+
+  function base64UrlEncode(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.byteLength; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  try {
+    const hashed = await sha256(verifier);
+    const challenge = base64UrlEncode(hashed);
+    let redirectUri;
+    if (isLoopback) {
+      const port = (window.location && window.location.port) ? `:${window.location.port}` : '';
+      redirectUri = `http://127.0.0.1${port}/api/spotify/callback`;
+    } else {
+      redirectUri = `${window.location.origin}/api/spotify/callback`;
+    }
+    const scope = 'playlist-read-private playlist-read-collaborative user-read-private';
+    const authUrl = `https://accounts.spotify.com/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&scope=${encodeURIComponent(scope)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge_method=S256&code_challenge=${encodeURIComponent(challenge)}&state=${encodeURIComponent(oauthState)}`;
+
+    window.open(authUrl, '_blank', 'width=500,height=700');
+  } catch (err) {
+    showToast('Failed to start PKCE authentication: ' + err.message);
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('message', (evt) => {
+    if (evt.data && evt.data.type === 'spotify_pkce_connected') {
+      showToast('Spotify account connected successfully!');
+      checkSpotifyPKCEStatus();
+    }
+  });
 }
 
 // --- EVENT LISTENERS SYSTEM ---
@@ -4084,8 +4344,42 @@ function setupEventListeners() {
         if (data.type === 'playlist') {
           if (data.songs && data.songs.length > 0) {
             importPlaylistFromData(data.name, data.songs);
+            if (data.failed_items && data.failed_items.length > 0) {
+              const retry = await showConfirmModal(
+                'Import Completed with Notes',
+                `Successfully imported ${data.imported_count || data.songs.length} tracks. ${data.failed_items.length} items could not be resolved. Would you like to retry the failed items only?`
+              );
+              if (retry) {
+                showToast('Retrying failed items only...');
+                try {
+                  const retryResp = await fetch('/api/playlist/retry-items', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ items: data.failed_items })
+                  });
+                  if (retryResp.ok) {
+                    const retryData = await retryResp.json();
+                    if (retryData.recovered_tracks && retryData.recovered_tracks.length > 0) {
+                      const pl = state.playlists[state.playlists.length - 1];
+                      if (pl && pl.songs) {
+                        pl.songs.push(...retryData.recovered_tracks);
+                        savePlaylists();
+                        renderPlaylists();
+                      }
+                      showToast(`Recovered ${retryData.recovered_tracks.length} additional tracks!`);
+                    } else {
+                      showToast('No additional tracks could be recovered.');
+                    }
+                  }
+                } catch (e) {
+                  showToast('Retry request failed: ' + e.message);
+                }
+              }
+            }
+          } else if (data.dev_mode_restricted) {
+            showToast('Spotify Dev Mode: Account must be registered under Users & Access in developer.spotify.com/dashboard');
           } else {
-            showToast('This playlist contains no playable songs.');
+            showToast(data.error || 'This playlist contains no playable songs.');
           }
         } else if (data.type === 'track') {
           const wantMix = await showConfirmModal(
@@ -4321,29 +4615,55 @@ function setupEventListeners() {
       state._rawSpotifySecret = inputSecret;
     }
 
+    const lastfmApiKey = document.getElementById('lastfmApiKey') ? document.getElementById('lastfmApiKey').value.trim() : '';
+    const listenbrainzUsername = document.getElementById('listenbrainzUsername') ? document.getElementById('listenbrainzUsername').value.trim() : '';
+
     try {
       const response = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spotifyClientId: clientId, spotifyClientSecret: effectiveSecret })
+        body: JSON.stringify({
+          spotifyClientId: clientId,
+          spotifyClientSecret: effectiveSecret,
+          lastfmApiKey: lastfmApiKey,
+          listenbrainzUsername: listenbrainzUsername
+        })
       });
       if (response.ok) {
         state.spotifyConfigured = Boolean(clientId && effectiveSecret);
         if (effectiveSecret) {
           document.getElementById('spotifyClientSecret').value = '••••••••••••••••';
         }
-        showToast('Spotify settings saved!');
+        showToast('Settings saved!');
         if (typeof CloudSync !== 'undefined' && CloudSync.mode === 'cloud') {
           CloudSync.debouncedPush();
         }
       } else {
-        showToast('Failed to save Spotify settings');
+        showToast('Failed to save settings');
       }
     } catch (e) {
-      console.error('Error saving Spotify settings:', e);
-      showToast('Failed to save Spotify settings');
+      console.error('Error saving settings:', e);
+      showToast('Failed to save settings');
     }
   });
+
+  const btnSpotifyPkce = document.getElementById('btnSpotifyPkce');
+  if (btnSpotifyPkce) {
+    btnSpotifyPkce.addEventListener('click', () => {
+      loginSpotifyPKCE();
+    });
+  }
+
+  // Exploration slider control
+  const sliderExploration = document.getElementById('sliderExploration');
+  const valExploration = document.getElementById('valExploration');
+  if (sliderExploration) {
+    sliderExploration.addEventListener('input', (e) => {
+      const v = parseInt(e.target.value, 10);
+      state.exploration = v / 100;
+      if (valExploration) valExploration.textContent = `${v}%`;
+    });
+  }
 
   // Player Playback controls triggers
   document.getElementById('btnPlayPause').addEventListener('click', togglePlayPause);
@@ -6967,6 +7287,9 @@ function togglePlayPause() {
       try { activeAudio.pause(); } catch (e) {}
     }
     if (window.AetherAudioEngine && AetherAudioEngine.initialized) {
+      if (typeof AetherAudioEngine.cancelCrossfade === 'function') {
+        AetherAudioEngine.cancelCrossfade();
+      }
       if (AetherAudioEngine.deckA && AetherAudioEngine.deckA.audio) {
         try { AetherAudioEngine.deckA.audio.pause(); } catch (e) {}
       }
@@ -7061,6 +7384,16 @@ function playNext(forceAdvance = false) {
     console.log("Ignoring playNext() during rapid transition...");
     return;
   }
+
+  // Skip negative signal: only record as skipped track/artist on manual skips
+  if (!forceAdvance && state.currentSong) {
+    if (state.skippedTrackIds) state.skippedTrackIds.add(state.currentSong.id);
+    if (state.currentSong.artist && state.skippedArtists) state.skippedArtists.add(state.currentSong.artist);
+  }
+  if (window.AetherAudioEngine && AetherAudioEngine.cancelCrossfade) {
+    AetherAudioEngine.cancelCrossfade();
+  }
+
   state.isTransitioning = true;
   state.transitionStartTime = now;
   if (state.playQueue.length === 0) return;
@@ -8307,7 +8640,8 @@ async function fetchStationVibesForSong(seedSong, options = {}) {
 
   try {
     const excludeIds = (state.playQueue || []).map(s => s.id).filter(Boolean).join(',');
-    const url = `/api/recommendations?title=${encodeURIComponent(seedSong.title)}&artist=${encodeURIComponent(seedSong.artist || '')}&platform=${seedSong.platform || 'youtube'}&track_id=${seedSong.id || ''}&limit=20&exclude_ids=${encodeURIComponent(excludeIds)}`;
+    const negArtists = [...(state.skippedArtists || [])].slice(-10).join(',');
+    const url = `/api/recommendations?title=${encodeURIComponent(seedSong.title)}&artist=${encodeURIComponent(seedSong.artist || '')}&platform=${seedSong.platform || 'youtube'}&track_id=${seedSong.id || ''}&limit=20&exclude_ids=${encodeURIComponent(excludeIds)}&exploration=${state.exploration || 0.5}&negative_artists=${encodeURIComponent(negArtists)}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error("Recommendations request failed");
     const data = await res.json();
@@ -8365,7 +8699,8 @@ async function extendStationQueue(playImmediately = false) {
   state.isFetchingMoreQueue = true;
   try {
     const excludeIds = (state.playQueue || []).map(s => s.id).filter(Boolean).slice(-40).join(',');
-    const url = `/api/recommendations?title=${encodeURIComponent(seed.title)}&artist=${encodeURIComponent(seed.artist || '')}&platform=${seed.platform || 'youtube'}&track_id=${seed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}`;
+    const negArtists = [...(state.skippedArtists || [])].slice(-10).join(',');
+    const url = `/api/recommendations?title=${encodeURIComponent(seed.title)}&artist=${encodeURIComponent(seed.artist || '')}&platform=${seed.platform || 'youtube'}&track_id=${seed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}&exploration=${state.exploration || 0.5}&negative_artists=${encodeURIComponent(negArtists)}`;
     const res = await fetch(url);
     if (!res.ok) throw new Error("Extend queue request failed");
     let data = await res.json();
@@ -8374,7 +8709,7 @@ async function extendStationQueue(playImmediately = false) {
     if ((!Array.isArray(data) || data.length === 0) && candidateSeeds.length > 1) {
       const fallbackSeed = candidateSeeds[1];
       try {
-        const fallbackUrl = `/api/recommendations?title=${encodeURIComponent(fallbackSeed.title)}&artist=${encodeURIComponent(fallbackSeed.artist || '')}&platform=${fallbackSeed.platform || 'youtube'}&track_id=${fallbackSeed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}`;
+        const fallbackUrl = `/api/recommendations?title=${encodeURIComponent(fallbackSeed.title)}&artist=${encodeURIComponent(fallbackSeed.artist || '')}&platform=${fallbackSeed.platform || 'youtube'}&track_id=${fallbackSeed.id || ''}&limit=15&exclude_ids=${encodeURIComponent(excludeIds)}&exploration=${state.exploration || 0.5}&negative_artists=${encodeURIComponent(negArtists)}`;
         const fbRes = await fetch(fallbackUrl);
         if (fbRes.ok) {
           data = await fbRes.json();
@@ -8545,6 +8880,9 @@ function renderQueueUI() {
           }
         }
         renderQueueUI();
+        if (window.AetherJam && window.AetherJam.isActive && typeof window.AetherJam.broadcastQueue === 'function') {
+          window.AetherJam.broadcastQueue(state.playQueue, state.currentQueueIndex);
+        }
         showToast('Removed from queue');
       });
     }
@@ -10673,4 +11011,28 @@ window.AetherPlayer = {
     return typeof state !== 'undefined' ? state : {};
   }
 };
+
+if (typeof window !== 'undefined') {
+  window.playNext = playNext;
+  window.togglePlayPause = togglePlayPause;
+  window.seekToPercentage = seekToPercentage;
+  window.checkSpotifyPKCEStatus = checkSpotifyPKCEStatus;
+  window.loginSpotifyPKCE = loginSpotifyPKCE;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    AetherAudioEngine,
+    AetherPlaybackStateMachine,
+    PlaybackState,
+    AetherPreviewController,
+    MASTER_EQ_PRESETS,
+    state,
+    playNext,
+    togglePlayPause,
+    seekToPercentage,
+    checkSpotifyPKCEStatus,
+    loginSpotifyPKCE
+  };
+}
 

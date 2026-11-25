@@ -7,6 +7,10 @@ import time
 import threading
 import urllib.request
 import urllib.parse
+import ipaddress
+import hmac
+import secrets
+import hashlib
 try:
     from http.server import ThreadingHTTPServer as BaseHTTPServer, SimpleHTTPRequestHandler
 except ImportError:
@@ -14,6 +18,98 @@ except ImportError:
 # ytmusicapi is lazy-loaded on demand below to eliminate startup delay
 
 PORT = 3000
+
+VALID_TRACK_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
+
+def is_safe_stream_url(url):
+    """Validate that stream URL scheme is https and domain belongs strictly to legitimate Google/YouTube streaming networks."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != 'https':
+            return False
+        hostname = (parsed.hostname or '').lower()
+        if not hostname:
+            return False
+        # Block embedded userinfo or unusual ports
+        if parsed.username or parsed.password or (parsed.port and parsed.port != 443):
+            return False
+        # Reject raw IP addresses
+        try:
+            ipaddress.ip_address(hostname.strip('[]'))
+            return False
+        except ValueError:
+            pass
+        allowed_domains = ('googlevideo.com', 'youtube.com', 'ytimg.com')
+        return hostname in allowed_domains or any(hostname.endswith('.' + d) for d in allowed_domains)
+    except Exception:
+        return False
+
+def is_safe_redirect_url(url):
+    """Validate that redirect URL targets a trusted external music platform and does not probe loopback, private ranges, or metadata services."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ('http', 'https'):
+            return False
+        hostname = (parsed.hostname or '').lower()
+        if not hostname:
+            return False
+        if parsed.username or parsed.password:
+            return False
+        # Block raw IP addresses (IPv4, IPv6, private, loopback)
+        try:
+            ipaddress.ip_address(hostname.strip('[]'))
+            return False
+        except ValueError:
+            pass
+        if (hostname in ('localhost', '0.0.0.0') or
+            hostname.endswith('.internal') or
+            hostname.endswith('.local')):
+            return False
+        allowed_domains = (
+            'youtube.com',
+            'youtu.be',
+            'soundcloud.com',
+            'spotify.com'
+        )
+        return hostname in allowed_domains or any(hostname.endswith('.' + d) for d in allowed_domains)
+    except Exception:
+        return False
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent SSRF across redirect hops by ensuring every hop targets an allowed music domain."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_safe_redirect_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+class RateLimiter:
+    """Thread-safe sliding-window rate limiter per client IP."""
+    def __init__(self, max_requests=180, window_seconds=60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.hits = {}
+        self.lock = threading.Lock()
+
+    def is_allowed(self, client_ip):
+        now = time.time()
+        with self.lock:
+            timestamps = self.hits.get(client_ip, [])
+            timestamps = [t for t in timestamps if now - t < self.window_seconds]
+            if len(timestamps) >= self.max_requests:
+                self.hits[client_ip] = timestamps
+                return False
+            timestamps.append(now)
+            self.hits[client_ip] = timestamps
+            return True
+
+STREAM_PROXY_RATE_LIMITER = RateLimiter(max_requests=180, window_seconds=60)
+LINK_RESOLVE_RATE_LIMITER = RateLimiter(max_requests=60, window_seconds=60)
+_RECOMMENDATION_SOURCE_CACHE = {}
+
 
 # Check if running on Android (Chaquopy)
 IS_ANDROID = False
@@ -94,6 +190,7 @@ if IS_ANDROID:
     WEEKLY_RANKING_FILE = os.path.join(android_files_dir, 'weekly_ranking_cache.json')
     QUEUE_SESSION_FILE = os.path.join(android_files_dir, 'queue_session.json')
     COOKIES_FILE = os.path.join(android_files_dir, 'cookies.txt')
+    AUTH_TOKEN_FILE = os.path.join(android_files_dir, '.auth_token')
 else:
     CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
     BACKUP_FILE = os.path.join(DATA_DIR, 'playlists_backup.json')
@@ -104,6 +201,161 @@ else:
     WEEKLY_RANKING_FILE = os.path.join(DATA_DIR, 'weekly_ranking_cache.json')
     QUEUE_SESSION_FILE = os.path.join(DATA_DIR, 'queue_session.json')
     COOKIES_FILE = os.path.join(DATA_DIR, 'cookies.txt')
+    AUTH_TOKEN_FILE = os.path.join(DATA_DIR, '.auth_token')
+
+def is_loopback_host(host):
+    """Determine if a given host address is strictly loopback (127.0.0.1, localhost, ::1)."""
+    if not host:
+        return True
+    h = str(host).strip().lower()
+    if h in ('127.0.0.1', 'localhost', '::1', '[::1]'):
+        return True
+    try:
+        ip = ipaddress.ip_address(h.strip('[]'))
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+def get_bind_host():
+    """Retrieve bind host from HOST env variable, defaulting strictly to 127.0.0.1."""
+    host = os.environ.get('HOST')
+    if host is None or not host.strip():
+        return '127.0.0.1'
+    return host.strip()
+
+def is_auth_required():
+    """Access token is required whenever bound to non-loopback host or REQUIRE_AUTH is explicitly set."""
+    if os.environ.get('REQUIRE_AUTH', '').lower() in ('1', 'true', 'yes'):
+        return True
+    host = get_bind_host()
+    return not is_loopback_host(host)
+
+_SERVER_AUTH_TOKEN = None
+
+def get_server_auth_token():
+    """Retrieve or generate 32-byte secure random auth token stored outside git in DATA_DIR."""
+    global _SERVER_AUTH_TOKEN
+    if _SERVER_AUTH_TOKEN:
+        return _SERVER_AUTH_TOKEN
+    env_token = os.environ.get('AETHER_AUTH_TOKEN')
+    if env_token and env_token.strip():
+        _SERVER_AUTH_TOKEN = env_token.strip()
+        return _SERVER_AUTH_TOKEN
+    if os.path.exists(AUTH_TOKEN_FILE):
+        try:
+            with open(AUTH_TOKEN_FILE, 'r', encoding='utf-8') as f:
+                tok = f.read().strip()
+                if tok:
+                    _SERVER_AUTH_TOKEN = tok
+                    return _SERVER_AUTH_TOKEN
+        except Exception:
+            pass
+    tok = secrets.token_hex(32)
+    try:
+        with open(AUTH_TOKEN_FILE, 'w', encoding='utf-8') as f:
+            f.write(tok + '\n')
+    except Exception as e:
+        print("[Auth Warning]", e)
+    _SERVER_AUTH_TOKEN = tok
+    return _SERVER_AUTH_TOKEN
+
+def validate_auth_token(token_str):
+    """Constant-time token validation against server access token."""
+    if not token_str or not isinstance(token_str, str):
+        return False
+    server_tok = get_server_auth_token()
+    return hmac.compare_digest(token_str.strip().encode('utf-8'), server_tok.encode('utf-8'))
+
+def get_spotify_redirect_uri(request_origin=None):
+    """
+    Generate Spotify PKCE redirect URI conforming to official Spotify developer rules:
+    - Loopback must strictly use http://127.0.0.1:<port>/api/spotify/callback ('localhost' is rejected by Spotify)
+    - Remote/production redirect URIs must strictly use HTTPS
+    """
+    if not request_origin:
+        port = os.environ.get('PORT', PORT)
+        return f"http://127.0.0.1:{port}/api/spotify/callback"
+    try:
+        parsed = urllib.parse.urlparse(request_origin)
+        hostname = (parsed.hostname or '').lower()
+        port = parsed.port
+        scheme = parsed.scheme.lower()
+        if hostname in ('localhost', '127.0.0.1', '::1') or hostname.startswith('127.'):
+            port_part = f":{port}" if port else ""
+            return f"http://127.0.0.1{port_part}/api/spotify/callback"
+        if scheme == 'https':
+            port_part = f":{port}" if port and port not in (80, 443) else ""
+            return f"https://{hostname}{port_part}/api/spotify/callback"
+        return None
+    except Exception:
+        port = os.environ.get('PORT', PORT)
+        return f"http://127.0.0.1:{port}/api/spotify/callback"
+
+# Spotify PKCE temporary verifier relay (bridges localhost <-> 127.0.0.1 origin boundaries)
+PENDING_PKCE_VERIFIERS = {}
+PENDING_PKCE_LOCK = threading.Lock()
+
+# Playback diagnostics and error classification (no-secrets log)
+PLAYBACK_DIAGNOSTICS = []
+PLAYBACK_DIAGNOSTICS_LOCK = threading.Lock()
+
+def record_playback_diagnostic(video_id, category, message):
+    with PLAYBACK_DIAGNOSTICS_LOCK:
+        PLAYBACK_DIAGNOSTICS.append({
+            'timestamp': int(time.time()),
+            'video_id': video_id,
+            'category': category,
+            'message': message
+        })
+        if len(PLAYBACK_DIAGNOSTICS) > 50:
+            PLAYBACK_DIAGNOSTICS.pop(0)
+
+def classify_playback_error(err):
+    msg = str(err).lower()
+    if any(k in msg for k in ('age', 'sign in to confirm your age', 'age-restricted')):
+        return ('age_gated', 'Track is age-restricted on YouTube and requires authenticated cookies.')
+    if any(k in msg for k in ('bot', 'confirm you\'re not a bot', 'automated queries', 'robot')):
+        return ('bot_check', 'YouTube triggered bot verification check on this server IP. Try providing cookies or using a local residential IP.')
+    if any(k in msg for k in ('country', 'geo', 'not available in your country', 'location', 'blocked')):
+        return ('geo_blocked', 'Track is geo-blocked by YouTube in server location.')
+    if any(k in msg for k in ('private video', 'removed', 'deleted', 'unavailable', 'does not exist')):
+        return ('removed', 'Track has been removed or made private on YouTube.')
+    if any(k in msg for k in ('429', 'too many requests', 'rate-limit')):
+        return ('rate_limited', 'YouTube or server rate limit reached. Please wait before retrying.')
+    if any(k in msg for k in ('timeout', 'connection', 'network', 'unreachable', 'failed to connect')):
+        return ('network', 'Network connection error while reaching audio provider.')
+    return ('extraction_failed', 'Audio stream extraction failed from source provider.')
+
+# Per-user isolated storage helpers
+def sanitize_user_id(user_id):
+    if not user_id or str(user_id).strip() in ('default', 'None', ''):
+        return 'default'
+    cleaned = re.sub(r'[^a-zA-Z0-9_-]', '', str(user_id).strip())[:32]
+    return cleaned or 'default'
+
+def get_config_file(user_id=None):
+    uid = sanitize_user_id(user_id)
+    if uid != 'default':
+        return os.path.join(DATA_DIR, f'config_{uid}.json')
+    return CONFIG_FILE
+
+def get_backup_file(user_id=None):
+    uid = sanitize_user_id(user_id)
+    if uid != 'default':
+        return os.path.join(DATA_DIR, f'playlists_backup_{uid}.json')
+    return BACKUP_FILE
+
+def get_queue_session_file(user_id=None):
+    uid = sanitize_user_id(user_id)
+    if uid != 'default':
+        return os.path.join(DATA_DIR, f'queue_session_{uid}.json')
+    return QUEUE_SESSION_FILE
+
+def get_history_file(user_id=None):
+    uid = sanitize_user_id(user_id)
+    if uid != 'default':
+        return os.path.join(DATA_DIR, f'history_{uid}.json')
+    return HISTORY_FILE
 
 def get_cookies_filepath():
     """Return path to active cookies.txt if present in DATA_DIR or BUNDLE_DIR."""
@@ -166,23 +418,21 @@ def set_cached_lyrics(clean_t, clean_a, lyrics_obj):
         first_key = next(iter(LYRICS_CACHE))
         del LYRICS_CACHE[first_key]
 
-def read_history():
-    print("Reading history from:", HISTORY_FILE)
-    if os.path.exists(HISTORY_FILE):
+def read_history(user_id=None):
+    hfile = get_history_file(user_id)
+    if os.path.exists(hfile):
         try:
-            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                print("History loaded successfully, count:", len(data))
-                return data
+            with open(hfile, 'r', encoding='utf-8') as f:
+                return json.load(f)
         except Exception as e:
             print("Failed to read history:", e)
             return []
-    print("History file does not exist at path")
     return []
 
-def write_history(history):
+def write_history(history, user_id=None):
+    hfile = get_history_file(user_id)
     try:
-        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+        with open(hfile, 'w', encoding='utf-8') as f:
             json.dump(history, f, indent=2, ensure_ascii=False)
     except Exception as e:
         print("Failed to write history:", e)
@@ -297,18 +547,20 @@ def get_most_listened_this_week():
         
     return top_tracks
 
-def read_queue_session():
-    if os.path.exists(QUEUE_SESSION_FILE):
+def read_queue_session(user_id=None):
+    qfile = get_queue_session_file(user_id)
+    if os.path.exists(qfile):
         try:
-            with open(QUEUE_SESSION_FILE, 'r', encoding='utf-8') as f:
+            with open(qfile, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return None
     return None
 
-def write_queue_session(session_data):
+def write_queue_session(session_data, user_id=None):
+    qfile = get_queue_session_file(user_id)
     try:
-        with open(QUEUE_SESSION_FILE, 'w', encoding='utf-8') as f:
+        with open(qfile, 'w', encoding='utf-8') as f:
             json.dump(session_data, f, ensure_ascii=False)
         return True
     except Exception as e:
@@ -340,20 +592,40 @@ ytmusic = LazyYTMusic()
 # Create necessary folders
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
-# Helper to read config
-def read_config():
+# Helper to read config (scoped per-user if user_id is provided)
+def read_config(user_id=None):
+    base_config = {}
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                base_config = json.load(f)
         except Exception:
-            return {}
-    return {}
+            base_config = {}
+    uid = sanitize_user_id(user_id)
+    if uid == 'default':
+        return base_config
 
-# Helper to write config
-def write_config(config):
+    clean_base = dict(base_config)
+    clean_base.pop('spotifyUserAccessToken', None)
+    clean_base.pop('spotifyUserRefreshToken', None)
+    clean_base.pop('spotifyTokenExpiresAt', None)
+
+    u_file = get_config_file(uid)
+    if os.path.exists(u_file):
+        try:
+            with open(u_file, 'r', encoding='utf-8') as f:
+                u_config = json.load(f)
+                clean_base.update(u_config)
+                return clean_base
+        except Exception:
+            pass
+    return clean_base
+
+# Helper to write config (scoped per-user if user_id is provided)
+def write_config(config, user_id=None):
+    target_file = get_config_file(user_id)
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+        with open(target_file, 'w', encoding='utf-8') as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
     except Exception as e:
         print("Error writing config:", e)
@@ -425,6 +697,46 @@ def get_spotify_access_token(client_id=None, client_secret=None):
         print("Spotify auth error:", err)
         return None
 
+def get_spotify_user_token(user_id=None):
+    """Retrieve or refresh user Spotify access token obtained via PKCE flow."""
+    config = read_config(user_id)
+    token = config.get('spotifyUserAccessToken')
+    exp = config.get('spotifyTokenExpiresAt', 0)
+    refresh_token = config.get('spotifyUserRefreshToken')
+    now = time.time()
+
+    if token and now < exp - 60:
+        return token
+
+    if refresh_token:
+        client_id = config.get('spotifyClientId') or DEFAULT_SPOTIFY_CLIENT_ID
+        if client_id:
+            try:
+                data = urllib.parse.urlencode({
+                    'grant_type': 'refresh_token',
+                    'refresh_token': refresh_token,
+                    'client_id': client_id
+                }).encode('utf-8')
+                req = urllib.request.Request(
+                    'https://accounts.spotify.com/api/token',
+                    data=data,
+                    headers={'Content-Type': 'application/x-www-form-urlencoded'}
+                )
+                with urllib.request.urlopen(req, timeout=10) as res:
+                    token_data = json.loads(res.read().decode('utf-8'))
+                new_token = token_data.get('access_token')
+                expires_in = token_data.get('expires_in', 3600)
+                if new_token:
+                    config['spotifyUserAccessToken'] = new_token
+                    config['spotifyTokenExpiresAt'] = now + expires_in
+                    if 'refresh_token' in token_data:
+                        config['spotifyUserRefreshToken'] = token_data['refresh_token']
+                    write_config(config, user_id)
+                    return new_token
+            except Exception as e:
+                print(f"[Spotify PKCE Refresh Error] {e}")
+    return None
+
 # Banned modifiers, remix memes, loops, and junk keywords for true music vibe discovery
 BANNED_VIBE_KEYWORDS = {
     'slowed', 'reverb', 'sped up', 'speed up', 'speedup', 'spedup',
@@ -491,8 +803,99 @@ def normalize_track_key(title, artist):
     a = re.sub(r'[^\w\s]', '', (artist or '').lower()).strip()
     return f"{t}::{a}"
 
+def get_lastfm_recommendations(title, artist, limit=10):
+    """Fetch track/artist recommendations from Last.fm with caching and graceful absence of API keys."""
+    config = read_config()
+    api_key = (config.get('lastfmApiKey') or '').strip()
+    if not api_key or not artist:
+        return []
+
+    cache_key = f"lastfm:{artist.lower()}::{title.lower() if title else ''}"
+    now = time.time()
+    if cache_key in _RECOMMENDATION_SOURCE_CACHE:
+        val, exp = _RECOMMENDATION_SOURCE_CACHE[cache_key]
+        if now < exp:
+            return val
+
+    results = []
+    try:
+        # Prefer track.getsimilar if title is provided, otherwise artist.getsimilar
+        if title:
+            url = f"http://ws.audioscrobbler.com/2.0/?method=track.getsimilar&artist={urllib.parse.quote(artist)}&track={urllib.parse.quote(title)}&api_key={api_key}&format=json&limit={limit}"
+        else:
+            url = f"http://ws.audioscrobbler.com/2.0/?method=artist.getsimilar&artist={urllib.parse.quote(artist)}&api_key={api_key}&format=json&limit={limit}"
+
+        req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
+        with urllib.request.urlopen(req, timeout=5) as res:
+            data = json.loads(res.read().decode('utf-8'))
+
+        tracks = data.get('similartracks', {}).get('track', [])
+        if not tracks and 'similarartists' in data:
+            artists = data.get('similarartists', {}).get('artist', [])
+            for a in artists[:limit]:
+                a_name = a.get('name')
+                if a_name:
+                    results.append({'title': f"{a_name} Top Track", 'artist': a_name, 'source': 'lastfm'})
+        else:
+            for t in tracks[:limit]:
+                t_name = t.get('name')
+                a_info = t.get('artist')
+                a_name = a_info.get('name') if isinstance(a_info, dict) else str(a_info or '')
+                if t_name and a_name:
+                    results.append({'title': t_name, 'artist': a_name, 'source': 'lastfm'})
+
+        _RECOMMENDATION_SOURCE_CACHE[cache_key] = (results, now + 3600)
+    except Exception as e:
+        print(f"[Last.fm recommendation note] {e}")
+    return results
+
+def get_listenbrainz_recommendations(artist, title='', limit=10):
+    """Fetch music recommendations from ListenBrainz with caching and graceful handling."""
+    if not artist and not title:
+        return []
+
+    cache_key = f"listenbrainz:{(artist or '').lower()}::{(title or '').lower()}"
+    now = time.time()
+    if cache_key in _RECOMMENDATION_SOURCE_CACHE:
+        val, exp = _RECOMMENDATION_SOURCE_CACHE[cache_key]
+        if now < exp:
+            return val
+
+    results = []
+    try:
+        config = read_config()
+        lb_user = (config.get('listenbrainzUsername') or '').strip()
+        if lb_user:
+            url = f"https://api.listenbrainz.org/1/user/{urllib.parse.quote(lb_user)}/listens?count={limit}"
+            req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
+            with urllib.request.urlopen(req, timeout=5) as res:
+                data = json.loads(res.read().decode('utf-8'))
+            for item in data.get('payload', {}).get('listens', [])[:limit]:
+                meta = item.get('track_metadata', {})
+                t_name = meta.get('track_name')
+                a_name = meta.get('artist_name')
+                if t_name and a_name:
+                    results.append({'title': t_name, 'artist': a_name, 'source': 'listenbrainz'})
+
+        # Sitewide recordings fallback if user listens empty or not configured
+        if not results:
+            url = "https://api.listenbrainz.org/1/stats/sitewide/recordings"
+            req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
+            with urllib.request.urlopen(req, timeout=5) as res:
+                data = json.loads(res.read().decode('utf-8'))
+            for item in data.get('payload', {}).get('recordings', [])[:limit]:
+                t_name = item.get('track_name')
+                a_name = item.get('artist_name')
+                if t_name and a_name:
+                    results.append({'title': t_name, 'artist': a_name, 'source': 'listenbrainz'})
+
+        _RECOMMENDATION_SOURCE_CACHE[cache_key] = (results, now + 3600)
+    except Exception as e:
+        print(f"[ListenBrainz recommendation note] {e}")
+    return results
+
 # Get related tracks from YouTube Music algorithmic radio (same vibe, no duplicates/slowed/reverb)
-def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist='', limit=15, exclude_ids=None):
+def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist='', limit=15, exclude_ids=None, exploration=0.5, negative_artists=None):
     try:
         # Invoking radio=True triggers YouTube Music's machine-learned song radio algorithm
         playlist = ytmusic.get_watch_playlist(videoId=video_id, radio=True, limit=50)
@@ -514,6 +917,13 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                 seen_ids.update(x.strip() for x in exclude_ids.split(',') if x.strip())
             elif isinstance(exclude_ids, (list, set)):
                 seen_ids.update(exclude_ids)
+
+        neg_artists_set = set()
+        if negative_artists:
+            if isinstance(negative_artists, (list, set)):
+                neg_artists_set = {x.strip().lower() for x in negative_artists if x.strip()}
+            elif isinstance(negative_artists, str):
+                neg_artists_set = {x.strip().lower() for x in negative_artists.split(',') if x.strip()}
         
         def process_candidate_list(cand_list):
             for item in cand_list:
@@ -534,12 +944,20 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                     continue
                 seen_keys.add(track_key)
 
-                # Artist diversity cap: max 1 other song by the seed artist, max 2 by any other artist
                 main_artist = artists[0].get('name', '').lower() if artists else artist_name.lower()
+
+                # Skip negative signal: reject tracks by recently skipped artists
+                if neg_artists_set and main_artist in neg_artists_set:
+                    continue
+
+                # Artist diversity cap: max 1 other song by the seed artist
                 if seed_artist and main_artist == seed_artist.lower():
                     if artist_counts.get(main_artist, 0) >= 1:
                         continue
-                if artist_counts.get(main_artist, 0) >= 2:
+
+                # Per-artist repeat cap: max 1 on high exploration (>=0.7), max 2 otherwise
+                repeat_cap = 1 if exploration >= 0.7 else 2
+                if artist_counts.get(main_artist, 0) >= repeat_cap:
                     continue
                 artist_counts[main_artist] = artist_counts.get(main_artist, 0) + 1
                 
@@ -854,12 +1272,18 @@ SOUNDCLOUD_TRACK_RE = re.compile(r'soundcloud\.com/([a-zA-Z0-9_-]+)/(?!sets/|dis
 SOUNDCLOUD_PLAYLIST_RE = re.compile(r'soundcloud\.com/([a-zA-Z0-9_-]+)/sets/([a-zA-Z0-9_-]+)')
 
 def resolve_redirect(url):
+    if not is_safe_redirect_url(url):
+        return url
     try:
         req = urllib.request.Request(url, headers={
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         })
-        with urllib.request.urlopen(req) as res:
-            return res.geturl()
+        opener = urllib.request.build_opener(SafeRedirectHandler)
+        with opener.open(req, timeout=6) as res:
+            final_url = res.geturl()
+            if is_safe_redirect_url(final_url):
+                return final_url
+            return url
     except Exception as e:
         print("Redirect resolve error:", e)
         return url
@@ -1150,7 +1574,7 @@ def resolve_youtube_playlist(playlist_id, video_id=None, limit=100):
             'Accept-Language': 'en-US,en;q=0.9'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.urlopen(req, timeout=10) as res:
             html = res.read().decode('utf-8')
             
         start_str = 'var ytInitialData = '
@@ -1215,7 +1639,7 @@ def resolve_spotify_track(track_id):
         try:
             url = f"https://api.spotify.com/v1/tracks/{track_id}"
             req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-            with urllib.request.urlopen(req) as res:
+            with urllib.request.urlopen(req, timeout=10) as res:
                 t = json.loads(res.read().decode('utf-8'))
             artists = ", ".join([a['name'] for a in t['artists']])
             thumbnail = t['album']['images'][0]['url'] if t['album']['images'] else ''
@@ -1273,7 +1697,7 @@ def resolve_spotify_track(track_id):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.urlopen(req, timeout=10) as res:
             html = res.read().decode('utf-8')
             
         title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html)
@@ -1310,7 +1734,7 @@ _YOUTUBE_RESOLVE_LOCKS = {}
 _YOUTUBE_LOCKS_GUARD = threading.Lock()
 
 def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
-    if not video_id:
+    if not video_id or not VALID_TRACK_ID_RE.match(video_id):
         return (None, {}) if return_headers else None
     now = time.time()
     if not force_refresh and video_id in YOUTUBE_AUDIO_CACHE:
@@ -1365,7 +1789,9 @@ def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
                     YOUTUBE_AUDIO_CACHE[video_id] = (url, headers, time.time() + 3600)
                     return (url, headers) if return_headers else url
         except Exception as e:
-            print(f"[get_youtube_audio_url yt_dlp note] {e}")
+            cat, actionable = classify_playback_error(e)
+            record_playback_diagnostic(video_id, cat, actionable)
+            print(f"[get_youtube_audio_url diagnostic] video_id={video_id} category={cat}")
 
         return (None, {}) if return_headers else None
     finally:
@@ -1398,12 +1824,29 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
         track_list = entity.get('trackList', [])
 
         tracks = []
+        seen_track_ids = set()
+        seen_track_keys = set()
+        total_encountered = 0
+        failed_items = []
+
         for t in track_list:
+            total_encountered += 1
             t_id = t.get('uri', '').replace('spotify:track:', '') or t.get('id', '')
             t_title = t.get('title', '')
             t_artist = t.get('subtitle', 'Unknown Artist')
             duration_ms = t.get('duration', 180000)
             preview_url = t.get('audioPreview', {}).get('url') if t.get('audioPreview') else None
+
+            if not t_title:
+                failed_items.append({'index': total_encountered, 'id': t_id, 'reason': 'Missing track metadata'})
+                continue
+
+            t_key = normalize_track_key(t_title, t_artist)
+            if (t_id and t_id in seen_track_ids) or (t_key in seen_track_keys):
+                continue
+            if t_id:
+                seen_track_ids.add(t_id)
+            seen_track_keys.add(t_key)
 
             tracks.append({
                 'id': t_id,
@@ -1421,27 +1864,34 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
         if tracks:
             return {
                 'name': name,
-                'tracks': tracks
+                'tracks': tracks,
+                'total_encountered': total_encountered,
+                'imported_count': len(tracks),
+                'failed_items': failed_items
             }
     except Exception as e:
         print("Spotify embed playlist scrape failed:", e)
     return None
 
-def resolve_spotify_playlist(playlist_id, limit=100):
-    config = read_config()
+def resolve_spotify_playlist(playlist_id, limit=500, user_id=None):
+    config = read_config(user_id)
     client_id = config.get('spotifyClientId')
     client_secret = config.get('spotifyClientSecret')
-    token = get_spotify_access_token(client_id, client_secret)
+    token = get_spotify_user_token(user_id) or get_spotify_access_token(client_id, client_secret)
     
     if token:
         try:
             url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
             req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-            with urllib.request.urlopen(req) as res:
+            with urllib.request.urlopen(req, timeout=10) as res:
                 playlist_data = json.loads(res.read().decode('utf-8'))
                 
             name = playlist_data.get('name', 'Imported Spotify Playlist')
             tracks = []
+            seen_track_ids = set()
+            seen_track_keys = set()
+            total_encountered = 0
+            failed_items = []
             
             tracks_obj = playlist_data.get('tracks', {})
             items = tracks_obj.get('items', [])
@@ -1449,15 +1899,28 @@ def resolve_spotify_playlist(playlist_id, limit=100):
             
             while True:
                 for item in items:
+                    total_encountered += 1
                     t = item.get('track')
                     if not t:
+                        failed_items.append({'index': total_encountered, 'reason': 'Track unavailable or deleted in region'})
                         continue
+                    t_id = t.get('id')
                     artists = ", ".join([a['name'] for a in t.get('artists', [])])
+                    title = t.get('name', '')
+                    t_key = normalize_track_key(title, artists)
+
+                    # Deduplication
+                    if (t_id and t_id in seen_track_ids) or (t_key in seen_track_keys):
+                        continue
+                    if t_id:
+                        seen_track_ids.add(t_id)
+                    seen_track_keys.add(t_key)
+
                     thumbnail = t.get('album', {}).get('images', [{}])[0].get('url', 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=200&auto=format&fit=crop')
                     
                     tracks.append({
-                        'id': t.get('id'),
-                        'title': t.get('name'),
+                        'id': t_id,
+                        'title': title,
                         'artist': artists,
                         'duration': format_duration_ms(t.get('duration_ms', 180000)),
                         'thumbnail': thumbnail,
@@ -1475,7 +1938,7 @@ def resolve_spotify_playlist(playlist_id, limit=100):
                     
                 try:
                     req_next = urllib.request.Request(next_url, headers={'Authorization': f'Bearer {token}'})
-                    with urllib.request.urlopen(req_next) as res_next:
+                    with urllib.request.urlopen(req_next, timeout=10) as res_next:
                         next_data = json.loads(res_next.read().decode('utf-8'))
                     items = next_data.get('items', [])
                     next_url = next_data.get('next')
@@ -1485,8 +1948,32 @@ def resolve_spotify_playlist(playlist_id, limit=100):
             if tracks:
                 return {
                     'name': name,
-                    'tracks': tracks
+                    'tracks': tracks,
+                    'total_encountered': total_encountered,
+                    'imported_count': len(tracks),
+                    'failed_items': failed_items
                 }
+        except urllib.error.HTTPError as he:
+            err_body = ''
+            try:
+                err_body = he.read().decode('utf-8')
+            except Exception:
+                pass
+            if he.code == 403 or 'user not registered' in err_body.lower():
+                return {
+                    'name': 'Spotify Playlist',
+                    'tracks': [],
+                    'error': 'Spotify Developer Mode Restriction: Your Spotify App is in Development Mode. Only Spotify accounts explicitly added under "Users and Access" in your Spotify Developer Dashboard can access this. Add your email at developer.spotify.com/dashboard.',
+                    'dev_mode_restricted': True
+                }
+            elif he.code == 404:
+                return {
+                    'name': 'Spotify Playlist',
+                    'tracks': [],
+                    'error': 'Spotify playlist not found or private. For private playlists, connect via Spotify PKCE in settings.',
+                    'is_private': True
+                }
+            print("Spotify API playlist fetch failed, falling back to embed scrape:", he)
         except Exception as e:
             print("Spotify API playlist fetch failed, falling back to embed scrape:", e)
 
@@ -1503,7 +1990,7 @@ def resolve_soundcloud_track(url):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.urlopen(req, timeout=10) as res:
             html = res.read().decode('utf-8')
             
         title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html)
@@ -1547,7 +2034,7 @@ def resolve_soundcloud_playlist(url, limit=100):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.urlopen(req, timeout=10) as res:
             html = res.read().decode('utf-8')
             
         name_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html)
@@ -1690,7 +2177,6 @@ def get_offline_stats():
 
 def download_track_offline(song_data, is_cache=False):
     import yt_dlp
-    import time
     
     song_id = song_data.get('id')
     if not song_id:
@@ -1893,33 +2379,330 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         self.send_header('Expires', '0')
         super().end_headers()
 
+    def is_safe_host_header(self):
+        """DNS rebinding protection: Validate Host header matches loopback, local IP, or configured hosts."""
+        host_hdr = self.headers.get('Host', '').strip()
+        if not host_hdr:
+            return False
+        if host_hdr.startswith('['):
+            raw_host = host_hdr.split(']')[0].strip('[')
+        elif ':' in host_hdr:
+            raw_host = host_hdr.split(':')[0].strip()
+        else:
+            raw_host = host_hdr.strip()
+
+        h_lower = raw_host.lower()
+
+        # 1. Loopback addresses
+        if h_lower in ('localhost', '127.0.0.1', '::1'):
+            return True
+        try:
+            if ipaddress.ip_address(h_lower).is_loopback:
+                return True
+        except ValueError:
+            pass
+
+        # 2. Local machine IP
+        try:
+            local_ip = get_local_ip()
+            if local_ip and h_lower == local_ip.lower():
+                return True
+        except Exception:
+            pass
+
+        # 3. Configured HOST env var
+        bind_h = get_bind_host().lower()
+        if bind_h not in ('0.0.0.0', '::') and h_lower == bind_h:
+            return True
+
+        # 4. Explicit ALLOWED_HOSTS
+        allowed_hosts = [x.strip().lower() for x in os.environ.get('ALLOWED_HOSTS', '').split(',') if x.strip()]
+        if h_lower in allowed_hosts:
+            return True
+
+        # 5. Behind trusted reverse proxy: Check X-Forwarded-Host if present against allowed hosts
+        if os.environ.get('TRUST_PROXIES', '').lower() in ('1', 'true', 'yes'):
+            xf_host = self.headers.get('X-Forwarded-Host', '').strip().lower()
+            if xf_host:
+                xf_clean = xf_host.split(':')[0].strip('[]')
+                if xf_clean in ('localhost', '127.0.0.1', '::1') or xf_clean in allowed_hosts:
+                    return True
+
+        return False
+
+    def get_allowed_origin(self):
+        """Strict same-origin CORS: Only allow matching origin or trusted origins."""
+        origin = self.headers.get('Origin', '').strip()
+        if not origin or origin.lower() == 'null':
+            return None
+        try:
+            parsed = urllib.parse.urlparse(origin)
+            hostname = (parsed.hostname or '').lower()
+            if not hostname:
+                if parsed.scheme in ('app', 'file'):
+                    return origin
+                return None
+
+            # 1. Loopback origins
+            if hostname in ('localhost', '127.0.0.1', '::1') or hostname.startswith('127.'):
+                return origin
+
+            # 2. Local machine IP
+            local_ip = get_local_ip()
+            if local_ip and hostname == local_ip.lower():
+                return origin
+
+            # 3. Configured bind host
+            bind_h = get_bind_host().lower()
+            if bind_h not in ('0.0.0.0', '::') and hostname == bind_h:
+                return origin
+
+            # 4. Explicit ALLOWED_HOSTS
+            allowed_hosts = [x.strip().lower() for x in os.environ.get('ALLOWED_HOSTS', '').split(',') if x.strip()]
+            if hostname in allowed_hosts:
+                return origin
+
+            # 5. Desktop webview schemes
+            if parsed.scheme in ('app', 'file'):
+                return origin
+        except Exception:
+            pass
+        return None
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == 'access-control-allow-origin':
+            allowed_origin = self.get_allowed_origin()
+            if allowed_origin:
+                super().send_header('Access-Control-Allow-Origin', allowed_origin)
+                super().send_header('Access-Control-Allow-Credentials', 'true')
+            return
+        super().send_header(keyword, value)
+
+    def get_client_ip(self):
+        """Determine client IP, honoring X-Forwarded-For only when TRUST_PROXIES is enabled."""
+        trust_proxies = os.environ.get('TRUST_PROXIES', '').lower() in ('1', 'true', 'yes')
+        if trust_proxies:
+            xff = self.headers.get('X-Forwarded-For')
+            if xff:
+                parts = [p.strip() for p in xff.split(',') if p.strip()]
+                if parts:
+                    return parts[0]
+            x_real_ip = self.headers.get('X-Real-IP')
+            if x_real_ip and x_real_ip.strip():
+                return x_real_ip.strip()
+        return self.client_address[0] if self.client_address else '127.0.0.1'
+
+    def check_access_token(self):
+        """Validate access token via cookie, Authorization header, X-Aether-Token, or query param."""
+        if not is_auth_required():
+            return True
+
+        # 1. Authorization: Bearer <token>
+        auth_hdr = self.headers.get('Authorization', '').strip()
+        if auth_hdr.lower().startswith('bearer '):
+            candidate = auth_hdr[7:].strip()
+            if validate_auth_token(candidate):
+                return True
+
+        # 2. X-Aether-Token header
+        custom_hdr = self.headers.get('X-Aether-Token', '').strip()
+        if custom_hdr and validate_auth_token(custom_hdr):
+            return True
+
+        # 3. Cookie: aether_token=<token>
+        cookie_hdr = self.headers.get('Cookie', '')
+        if cookie_hdr:
+            for part in cookie_hdr.split(';'):
+                part = part.strip()
+                if part.startswith('aether_token='):
+                    candidate = part.split('=', 1)[1].strip()
+                    if validate_auth_token(candidate):
+                        return True
+
+        # 4. Query param ?token=<token>
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if 'token' in qs and qs['token']:
+                candidate = qs['token'][0].strip()
+                if validate_auth_token(candidate):
+                    return True
+        except Exception:
+            pass
+
+        return False
+
+    def is_csrf_safe(self):
+        """Verify custom header on state-changing requests to defeat CSRF."""
+        if self.command in ('GET', 'HEAD', 'OPTIONS'):
+            return True
+        if self.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return True
+        if self.headers.get('X-Aether-Token'):
+            return True
+        if self.headers.get('X-CSRF-Protection'):
+            return True
+        if self.headers.get('Authorization'):
+            return True
+        sec_fetch_site = self.headers.get('Sec-Fetch-Site', '').lower()
+        if sec_fetch_site in ('same-origin', 'none'):
+            return True
+        return False
+
+    def get_user_id(self):
+        """Retrieve sanitized user identifier for per-user isolation."""
+        uid = self.headers.get('X-User-Id', '').strip()
+        if not uid:
+            cookie_hdr = self.headers.get('Cookie', '')
+            if cookie_hdr:
+                for part in cookie_hdr.split(';'):
+                    part = part.strip()
+                    if part.startswith('aether_user_id='):
+                        uid = part.split('=', 1)[1].strip()
+                        break
+        return sanitize_user_id(uid)
+
     def do_OPTIONS(self):
+        if not self.is_safe_host_header():
+            self.send_error(400, "Invalid Host header (DNS rebinding protection)")
+            return
+        origin = self.headers.get('Origin', '').strip()
+        allowed_origin = self.get_allowed_origin() if origin else None
+        if origin and not allowed_origin:
+            self.send_error(403, "Forbidden cross-origin preflight")
+            return
         self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if allowed_origin:
+            self.send_header('Access-Control-Allow-Origin', allowed_origin)
+            self.send_header('Access-Control-Allow-Credentials', 'true')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS, HEAD')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Range')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Range, Authorization, X-Requested-With, X-Aether-Token, X-User-Id, X-CSRF-Protection')
         self.end_headers()
 
     def do_HEAD(self):
+        if not self.is_safe_host_header():
+            self.send_error(400, "Invalid Host header (DNS rebinding protection)")
+            return
         url_parsed = urllib.parse.urlparse(self.path)
         path = url_parsed.path
+        if is_auth_required():
+            if path.startswith('/api/') or path.startswith('/uploads/'):
+                if not self.check_access_token():
+                    self.send_error(401, "Unauthorized: Access token required")
+                    return
         if path == '/api/stream/proxy':
+            client_ip = self.get_client_ip()
+            if not STREAM_PROXY_RATE_LIMITER.is_allowed(client_ip):
+                self.send_error(429, "Too Many Requests")
+                return
             query_params = urllib.parse.parse_qs(url_parsed.query)
             video_id = query_params.get('id', [''])[0].strip()
+            if not video_id or not VALID_TRACK_ID_RE.match(video_id):
+                self.send_error(400, "Invalid video ID format")
+                return
             audio_url = get_youtube_audio_url(video_id)
-            if audio_url:
+            if audio_url and is_safe_stream_url(audio_url):
                 self.send_response(200)
                 self.send_header('Content-Type', 'audio/mp4')
                 self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
                 return
+            else:
+                self.send_error(404, "Audio stream not found")
+                return
         super().do_HEAD()
 
     def do_GET(self):
+        if not self.is_safe_host_header():
+            self.send_error(400, "Invalid Host header (DNS rebinding protection)")
+            return
+
+        # Check WebSocket upgrade attempts
+        if self.headers.get('Upgrade', '').lower() == 'websocket':
+            origin = self.headers.get('Origin', '')
+            allowed_origin = self.get_allowed_origin()
+            if not origin or not allowed_origin:
+                self.send_response(403)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error": "Forbidden: WebSocket origin rejected"}')
+                return
+            if is_auth_required() and not self.check_access_token():
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error": "Unauthorized: WebSocket token required"}')
+                return
+            self.send_response(501)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"error": "WebSocket protocol not implemented"}')
+            return
+
         url_parsed = urllib.parse.urlparse(self.path)
         query_params = urllib.parse.parse_qs(url_parsed.query)
         path = url_parsed.path
+
+        # Handle direct token login via /?token=<token> or /login?token=<token>
+        if path in ('/', '/login', '/index.html') and 'token' in query_params and query_params['token']:
+            candidate_token = query_params['token'][0].strip()
+            if validate_auth_token(candidate_token):
+                self.send_response(302)
+                self.send_header('Location', '/')
+                self.send_header('Set-Cookie', f'aether_token={candidate_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000')
+                self.end_headers()
+                return
+            else:
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error": "Invalid access token"}')
+                return
+
+        # Token requirement for non-loopback hosts
+        if is_auth_required():
+            if path.startswith('/api/') or path.startswith('/uploads/'):
+                if not self.check_access_token():
+                    self.send_response(401)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('WWW-Authenticate', 'Bearer realm="AetherPlayer"')
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "Unauthorized: Access token required"}')
+                    return
+            elif path in ('/', '/index.html') and not self.check_access_token():
+                self.send_response(401)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                login_page = """<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>AetherPlayer - Authentication Required</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0c0d11; color: #fff; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+        .card { background: #16181f; border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 32px; max-width: 440px; text-align: center; box-shadow: 0 10px 40px rgba(0,0,0,0.5); }
+        h2 { margin-top: 0; color: #00e5ff; }
+        p { color: #8a8d9b; font-size: 14px; line-height: 1.5; margin-bottom: 24px; }
+        input { width: 100%; box-sizing: border-box; padding: 12px 16px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.15); background: rgba(0,0,0,0.3); color: #fff; font-size: 14px; margin-bottom: 16px; outline: none; }
+        input:focus { border-color: #00e5ff; }
+        button { width: 100%; padding: 12px; border-radius: 8px; border: none; background: #00e5ff; color: #000; font-weight: bold; font-size: 15px; cursor: pointer; }
+        button:hover { background: #00b4d8; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h2>AetherPlayer Security</h2>
+        <p>This server is configured for remote network access. Please paste the 32-byte access token shown on your server startup console to proceed.</p>
+        <form method="GET" action="/">
+            <input type="password" name="token" placeholder="Paste 32-byte access token here" autofocus required />
+            <button type="submit">Unlock Player</button>
+        </form>
+    </div>
+</body>
+</html>"""
+                self.wfile.write(login_page.encode('utf-8'))
+                return
 
         # Intercept and serve uploaded assets manually (safeguards writeable directory paths on Android)
         if path.startswith('/uploads/'):
@@ -1981,7 +2764,6 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             else:
                 filepath = track_info['filepath']
 
-            import time
             if track_info:
                 track_info['lastPlayedAt'] = int(time.time())
                 write_offline_index(index)
@@ -2070,11 +2852,17 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
-            config = read_config()
-            # Send config with all settings included
+            user_id = self.get_user_id()
+            config = read_config(user_id)
+            # Mask API keys and credentials: never return full secrets to the browser
             res = {
                 'spotifyClientId': config.get('spotifyClientId', ''),
-                'spotifyClientSecret': config.get('spotifyClientSecret', ''),
+                'spotifyClientSecret': '••••••••••••••••' if config.get('spotifyClientSecret') else '',
+                'spotifyClientSecretConfigured': bool(config.get('spotifyClientSecret')),
+                'lastfmApiKey': '••••••••••••••••' if config.get('lastfmApiKey') else '',
+                'lastfmApiKeyConfigured': bool(config.get('lastfmApiKey')),
+                'listenbrainzUsername': config.get('listenbrainzUsername', ''),
+                'hasSpotifyPkce': bool(config.get('spotifyUserAccessToken') or config.get('spotifyUserRefreshToken')),
                 'username': config.get('username', 'Music Enthusiast'),
                 'avatar': config.get('avatar', 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=200&auto=format&fit=crop'),
                 'currentTheme': config.get('currentTheme', None),
@@ -2082,15 +2870,143 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             }
             self.wfile.write(json.dumps(res).encode('utf-8'))
             return
+
+        elif path == '/api/spotify/pkce/status':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            user_id = self.get_user_id()
+            config = read_config(user_id)
+            tok = get_spotify_user_token(user_id)
+            res = {
+                'authenticated': bool(tok),
+                'hasRefreshToken': bool(config.get('spotifyUserRefreshToken'))
+            }
+            self.wfile.write(json.dumps(res).encode('utf-8'))
+            return
+
+        elif path == '/api/spotify/pkce/verifier':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            state_key = query_params.get('state', [''])[0].strip()
+            verifier_val = None
+            if state_key:
+                now = time.time()
+                with PENDING_PKCE_LOCK:
+                    if state_key in PENDING_PKCE_VERIFIERS:
+                        val, ts = PENDING_PKCE_VERIFIERS.pop(state_key)
+                        if now - ts < 600:
+                            verifier_val = val
+            self.wfile.write(json.dumps({'verifier': verifier_val}).encode('utf-8'))
+            return
+
+        elif path == '/api/spotify/callback':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            callback_html = """<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Spotify Authorization</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121214; color: #fff; text-align: center; padding: 40px; }
+        .card { background: #1f1f23; border: 1px solid #333; border-radius: 12px; max-width: 480px; margin: 0 auto; padding: 30px; }
+        h2 { margin-top: 0; color: #1db954; }
+        p { color: #aaa; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h2>Connecting to Spotify...</h2>
+        <p id="statusMsg">Exchanging authorization code for access token...</p>
+    </div>
+    <script>
+        (async function() {
+            const statusEl = document.getElementById('statusMsg');
+            const params = new URLSearchParams(window.location.search);
+            const code = params.get('code');
+            const error = params.get('error');
+            let verifier = localStorage.getItem('spotify_pkce_verifier');
+            const stateParam = params.get('state');
+            if (!verifier && stateParam) {
+                try {
+                    const vResp = await fetch('/api/spotify/pkce/verifier?state=' + encodeURIComponent(stateParam));
+                    if (vResp.ok) {
+                        const vData = await vResp.json();
+                        if (vData && vData.verifier) {
+                            verifier = vData.verifier;
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            if (error) {
+                statusEl.textContent = 'Spotify authorization denied: ' + error;
+                return;
+            }
+            if (!code) {
+                statusEl.textContent = 'No authorization code found in request.';
+                return;
+            }
+            if (!verifier) {
+                statusEl.textContent = 'Missing PKCE code verifier in local storage. Please initiate login again from AetherPlayer.';
+                return;
+            }
+
+            try {
+                let redirectOrigin = window.location.origin;
+                if (window.location.hostname === 'localhost') {
+                    redirectOrigin = redirectOrigin.replace('localhost', '127.0.0.1');
+                }
+                const resp = await fetch('/api/spotify/pkce/token', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    },
+                    body: JSON.stringify({
+                        code: code,
+                        code_verifier: verifier,
+                        redirect_uri: redirectOrigin + '/api/spotify/callback'
+                    })
+                });
+                const resData = await resp.json();
+                if (resData.success) {
+                    localStorage.removeItem('spotify_pkce_verifier');
+                    statusEl.innerHTML = '<span style="color:#1db954;">✓ Successfully connected!</span><br><br>Returning to AetherPlayer...';
+                    if (window.opener) {
+                        try { window.opener.postMessage({ type: 'spotify_pkce_connected' }, '*'); } catch (e) {}
+                        setTimeout(() => window.close(), 1200);
+                    } else {
+                        setTimeout(() => { window.location.href = '/'; }, 1500);
+                    }
+                } else {
+                    statusEl.textContent = 'Token exchange failed: ' + (resData.error || 'Unknown error');
+                }
+            } catch (err) {
+                statusEl.textContent = 'Network error: ' + err.message;
+            }
+        })();
+    </script>
+</body>
+</html>"""
+            self.wfile.write(callback_html.encode('utf-8'))
+            return
             
         elif path == '/api/backup':
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
-            if os.path.exists(BACKUP_FILE):
+            user_id = self.get_user_id()
+            bfile = get_backup_file(user_id)
+            if os.path.exists(bfile):
                 try:
-                    with open(BACKUP_FILE, 'r', encoding='utf-8') as f:
+                    with open(bfile, 'r', encoding='utf-8') as f:
                         self.wfile.write(f.read().encode('utf-8'))
                 except Exception:
                     self.wfile.write(b'[]')
@@ -2143,7 +3059,6 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps(cached).encode('utf-8'))
                 return
 
-            import time
             global LYRICS_RATE_LIMIT_COOLDOWN
             now = time.time()
             if now < LYRICS_RATE_LIMIT_COOLDOWN:
@@ -2225,6 +3140,13 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             except ValueError:
                 limit_val = 15
             exclude_ids = query_params.get('exclude_ids', [''])[0].strip()
+            try:
+                raw_exp = float(query_params.get('exploration', ['0.5'])[0])
+                exploration_val = raw_exp / 100.0 if raw_exp > 1.0 else raw_exp
+                exploration_val = max(0.0, min(1.0, exploration_val))
+            except (ValueError, TypeError):
+                exploration_val = 0.5
+            negative_artists = query_params.get('negative_artists', [''])[0].strip()
             
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -2232,22 +3154,27 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             
             recommendations = []
+            spotify_pool = []
+            yt_pool = []
+            lb_pool = get_listenbrainz_recommendations(artist, title=title, limit=10)
+            lfm_pool = get_lastfm_recommendations(title, artist, limit=10)
             
             # Try Spotify Recommendations API only if playing platform is Spotify
             if platform == 'spotify':
-                config = read_config()
+                user_id = self.get_user_id()
+                config = read_config(user_id)
                 client_id = config.get('spotifyClientId')
                 client_secret = config.get('spotifyClientSecret')
                 if client_id and client_secret:
                     try:
-                        token = get_spotify_access_token(client_id, client_secret)
+                        token = get_spotify_user_token(user_id) or get_spotify_access_token(client_id, client_secret)
                         if token:
                             seed_id = track_id
                             # If seed track is not a valid 22-character Spotify ID (e.g. it is a YouTube fallback ID), search Spotify first to get seed id
                             if not seed_id or not (len(seed_id) == 22 and seed_id.isalnum()):
                                 search_url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(title + ' ' + artist)}&type=track&limit=1"
                                 req = urllib.request.Request(search_url, headers={'Authorization': f'Bearer {token}'})
-                                with urllib.request.urlopen(req) as res:
+                                with urllib.request.urlopen(req, timeout=6) as res:
                                     search_data = json.loads(res.read().decode('utf-8'))
                                     tracks = search_data.get('tracks', {}).get('items', [])
                                     if tracks:
@@ -2256,7 +3183,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                             if seed_id and len(seed_id) == 22 and seed_id.isalnum():
                                 recommend_url = f"https://api.spotify.com/v1/recommendations?seed_tracks={seed_id}&limit=20"
                                 req = urllib.request.Request(recommend_url, headers={'Authorization': f'Bearer {token}'})
-                                with urllib.request.urlopen(req) as res:
+                                with urllib.request.urlopen(req, timeout=8) as res:
                                     recommend_data = json.loads(res.read().decode('utf-8'))
                                     for track in recommend_data.get('tracks', []):
                                         t_name = track.get('name', '')
@@ -2271,7 +3198,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                         images = track.get('album', {}).get('images', [])
                                         thumbnail = images[0].get('url') if images else ''
                                         
-                                        recommendations.append({
+                                        spotify_pool.append({
                                             'id': t_id,
                                             'title': t_name,
                                             'artist': artist_str,
@@ -2280,37 +3207,123 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                             'url': f"https://open.spotify.com/track/{track.get('id')}",
                                             'platform': 'spotify'
                                         })
-                                        if len(recommendations) >= limit_val:
-                                            break
                     except Exception as e:
                         print("Spotify recommendations failed:", e)
                     
-            # Fallback for Spotify failures, or default for YouTube/SoundCloud
-            if not recommendations:
-                try:
-                    target_video_id = None
-                    if track_id and len(track_id) == 11:
-                        target_video_id = track_id
-                    
-                    if not target_video_id and (title or artist):
-                        search_results = search_youtube(f"{title} {artist}", limit=1)
-                        if search_results:
-                            target_video_id = search_results[0].get('id')
-                            
-                    if target_video_id:
-                        recommendations = get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids)
-                except Exception as e:
-                    print("YouTube Music related vibe recommendations failed:", e)
-                    
+            # YouTube Music Radio algorithmic pool
+            try:
+                target_video_id = None
+                if track_id and len(track_id) == 11:
+                    target_video_id = track_id
+                
+                if not target_video_id and (title or artist):
+                    search_results = search_youtube(f"{title} {artist}", limit=1)
+                    if search_results:
+                        target_video_id = search_results[0].get('id')
+                        
+                if target_video_id:
+                    yt_pool = get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids, exploration=exploration_val, negative_artists=negative_artists)
+            except Exception as e:
+                print("YouTube Music related vibe recommendations failed:", e)
+
+            # Combine pools with exploration slider and diversity weighting
+            extra_candidates = lb_pool + lfm_pool
+            neg_set = {x.strip().lower() for x in negative_artists.split(',') if x.strip()} if isinstance(negative_artists, str) else (set(negative_artists) if negative_artists else set())
+
+            seen_rec_keys = set()
+            artist_rec_counts = {}
+            recommendations = []
+
+            # Determine primary vs alternative quotas based on exploration slider (0.0 to 1.0)
+            if extra_candidates and exploration_val >= 0.4:
+                alt_ratio = min(0.5, (exploration_val - 0.2) * 0.5)
+                alt_target = max(1, int(limit_val * alt_ratio))
+                primary_target = limit_val - alt_target
+            else:
+                primary_target = limit_val
+                alt_target = 0
+
+            primary_candidates = spotify_pool if (platform == 'spotify' and spotify_pool) else yt_pool
+
+            # 1. Fill primary quota
+            for song in primary_candidates:
+                if len(recommendations) >= primary_target:
+                    break
+                s_key = normalize_track_key(song.get('title', ''), song.get('artist', ''))
+                s_artist = (song.get('artist') or '').split(',')[0].strip().lower()
+                if s_key in seen_rec_keys:
+                    continue
+                if neg_set and s_artist in neg_set:
+                    continue
+                rep_cap = 1 if exploration_val >= 0.7 else 2
+                if artist_rec_counts.get(s_artist, 0) >= rep_cap:
+                    continue
+                seen_rec_keys.add(s_key)
+                artist_rec_counts[s_artist] = artist_rec_counts.get(s_artist, 0) + 1
+                recommendations.append(song)
+
+            # 2. Blend in alternative discovery candidates from ListenBrainz / Last.fm
+            if extra_candidates:
+                for cand in extra_candidates:
+                    if len(recommendations) >= limit_val:
+                        break
+                    c_title = cand.get('title', '')
+                    c_artist = cand.get('artist', '')
+                    c_key = normalize_track_key(c_title, c_artist)
+                    main_art = c_artist.split(',')[0].strip().lower()
+                    if c_key in seen_rec_keys:
+                        continue
+                    if neg_set and main_art in neg_set:
+                        continue
+                    if is_vibe_polluted(c_title, seed_title=title, seed_artist=artist):
+                        continue
+                    rep_cap = 1 if exploration_val >= 0.7 else 2
+                    if artist_rec_counts.get(main_art, 0) >= rep_cap:
+                        continue
+
+                    yt_match = search_youtube(f"{c_title} {c_artist}", limit=1)
+                    if yt_match and yt_match[0].get('id'):
+                        song_obj = yt_match[0]
+                        song_obj['platform'] = platform if platform in ('youtube', 'spotify') else 'youtube'
+                        if platform == 'spotify':
+                            song_obj['isFallback'] = True
+                        seen_rec_keys.add(c_key)
+                        artist_rec_counts[main_art] = artist_rec_counts.get(main_art, 0) + 1
+                        recommendations.append(song_obj)
+
+            # 3. If still below limit_val, fill remainder from primary pool
+            if len(recommendations) < limit_val:
+                for song in primary_candidates:
+                    if len(recommendations) >= limit_val:
+                        break
+                    s_key = normalize_track_key(song.get('title', ''), song.get('artist', ''))
+                    if s_key not in seen_rec_keys:
+                        seen_rec_keys.add(s_key)
+                        recommendations.append(song)
+
+            print(f"[Recommendations Pool] youtube={len(yt_pool)}, spotify={len(spotify_pool)}, listenbrainz={len(lb_pool)}, lastfm={len(lfm_pool)} | Total merged={len(recommendations)} (exploration={exploration_val:.2f})")
             self.wfile.write(json.dumps(recommendations).encode('utf-8'))
             return
 
         elif path == '/api/resolve-link':
+            client_ip = self.get_client_ip()
+            if not LINK_RESOLVE_RATE_LIMITER.is_allowed(client_ip):
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"error": "Too Many Requests"}')
+                return
+
             url = query_params.get('url', [''])[0].strip()
             if not url:
                 self.send_response(400)
                 self.end_headers()
                 self.wfile.write(b'{"error": "URL required"}')
+                return
+
+            if not is_safe_redirect_url(url):
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error": "Target URL host is not permitted"}')
                 return
             
             limit_val = 100
@@ -2319,8 +3332,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     limit_val = int(query_params.get('limit')[0])
                     if limit_val <= 0:
                         limit_val = 100
-                    if limit_val > 300:
-                        limit_val = 300
+                    if limit_val > 2000:
+                        limit_val = 2000
                 except (ValueError, TypeError):
                     limit_val = 100
 
@@ -2346,13 +3359,19 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             # 2. Spotify Playlist Link
             elif SPOTIFY_PLAYLIST_RE.search(url):
                 playlist_id = SPOTIFY_PLAYLIST_RE.search(url).group(1)
-                res_playlist = resolve_spotify_playlist(playlist_id, limit=limit_val)
+                user_id = self.get_user_id()
+                res_playlist = resolve_spotify_playlist(playlist_id, limit=limit_val, user_id=user_id)
                 if res_playlist:
                     self.wfile.write(json.dumps({
                         'type': 'playlist', 
                         'name': res_playlist['name'], 
                         'songs': res_playlist['tracks'], 
-                        'error': res_playlist.get('error')
+                        'error': res_playlist.get('error'),
+                        'dev_mode_restricted': res_playlist.get('dev_mode_restricted', False),
+                        'is_private': res_playlist.get('is_private', False),
+                        'total_encountered': res_playlist.get('total_encountered', len(res_playlist['tracks'])),
+                        'imported_count': res_playlist.get('imported_count', len(res_playlist['tracks'])),
+                        'failed_items': res_playlist.get('failed_items', [])
                     }).encode('utf-8'))
                 else:
                     self.wfile.write(b'{"error": "Failed to resolve Spotify playlist"}')
@@ -2491,7 +3510,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         try:
                             url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(q)}&type=track,album,artist&limit=15"
                             req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-                            with urllib.request.urlopen(req) as res:
+                            with urllib.request.urlopen(req, timeout=8) as res:
                                 data = json.loads(res.read().decode('utf-8'))
                                 
                             for t in data.get('tracks', {}).get('items', []):
@@ -2637,7 +3656,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
-            history = read_history()
+            history = read_history(self.get_user_id())
             self.wfile.write(json.dumps(history).encode('utf-8'))
             return
 
@@ -2655,7 +3674,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
-            session = read_queue_session()
+            session = read_queue_session(self.get_user_id())
             self.wfile.write(json.dumps(session or {}).encode('utf-8'))
             return
 
@@ -2686,7 +3705,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     seed_tracks = ",".join([t['id'] for t in recent_spotify_tracks])
                     url = f"https://api.spotify.com/v1/recommendations?seed_tracks={seed_tracks}&limit=20"
                     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-                    with urllib.request.urlopen(req) as res:
+                    with urllib.request.urlopen(req, timeout=8) as res:
                         rec_data = json.loads(res.read().decode('utf-8'))
                     for t in rec_data.get('tracks', []):
                         artists_str = ", ".join([a['name'] for a in t['artists']])
@@ -2909,7 +3928,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     try:
                         url = f"https://api.spotify.com/v1/albums/{album_id}"
                         req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-                        with urllib.request.urlopen(req) as res:
+                        with urllib.request.urlopen(req, timeout=8) as res:
                             album_data = json.loads(res.read().decode('utf-8'))
                             
                         artists = ", ".join([a['name'] for a in album_data['artists']])
@@ -3020,7 +4039,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         if not is_spotify_id and name:
                             search_url = f"https://api.spotify.com/v1/search?q=artist:{urllib.parse.quote(name)}&type=artist&limit=1"
                             req = urllib.request.Request(search_url, headers={'Authorization': f'Bearer {token}'})
-                            with urllib.request.urlopen(req) as res:
+                            with urllib.request.urlopen(req, timeout=8) as res:
                                 search_data = json.loads(res.read().decode('utf-8'))
                             items = search_data.get('artists', {}).get('items', [])
                             if items:
@@ -3031,7 +4050,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                             # Get Artist Details
                             detail_url = f"https://api.spotify.com/v1/artists/{artist_id}"
                             req_det = urllib.request.Request(detail_url, headers={'Authorization': f'Bearer {token}'})
-                            with urllib.request.urlopen(req_det) as res_det:
+                            with urllib.request.urlopen(req_det, timeout=8) as res_det:
                                 artist_det = json.loads(res_det.read().decode('utf-8'))
                                 
                             name = artist_det.get('name')
@@ -3042,7 +4061,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                             # Get Top Tracks
                             tracks_url = f"https://api.spotify.com/v1/artists/{artist_id}/top-tracks?market=US"
                             req_tr = urllib.request.Request(tracks_url, headers={'Authorization': f'Bearer {token}'})
-                            with urllib.request.urlopen(req_tr) as res_tr:
+                            with urllib.request.urlopen(req_tr, timeout=8) as res_tr:
                                 tracks_data = json.loads(res_tr.read().decode('utf-8'))
                                 
                             tracks = []
@@ -3066,7 +4085,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                             # Get Albums (up to 50 albums & singles)
                             albums_url = f"https://api.spotify.com/v1/artists/{artist_id}/albums?limit=50&include_groups=album,single"
                             req_al = urllib.request.Request(albums_url, headers={'Authorization': f'Bearer {token}'})
-                            with urllib.request.urlopen(req_al) as res_al:
+                            with urllib.request.urlopen(req_al, timeout=8) as res_al:
                                 albums_data = json.loads(res_al.read().decode('utf-8'))
                                 
                             albums = []
@@ -3289,14 +4308,21 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
 
         elif path == '/api/stream/proxy':
             video_id = query_params.get('id', [''])[0].strip()
-            if not video_id:
-                self.send_error(400, "Video ID required")
+            if not video_id or not VALID_TRACK_ID_RE.match(video_id):
+                self.send_error(400, "Invalid or missing video ID format")
+                return
+
+            client_ip = self.get_client_ip()
+            if not STREAM_PROXY_RATE_LIMITER.is_allowed(client_ip):
+                self.send_error(429, "Too Many Requests")
                 return
 
             # Check manual override cache
             overrides = load_track_match_overrides()
             if video_id in overrides:
-                video_id = overrides[video_id]
+                cand_id = overrides[video_id]
+                if VALID_TRACK_ID_RE.match(cand_id):
+                    video_id = cand_id
             elif len(video_id) != 11 or video_id.startswith('itunes_'):
                 title = query_params.get('title', [''])[0].strip()
                 artist = query_params.get('artist', [''])[0].strip()
@@ -3304,7 +4330,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 dur_sec = parse_duration_seconds(dur_str)
                 if title:
                     matched, conf = match_track_to_youtube(title, artist, target_duration_sec=dur_sec)
-                    if matched and matched.get('id'):
+                    if matched and matched.get('id') and VALID_TRACK_ID_RE.match(matched['id']):
                         video_id = matched['id']
 
             audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
@@ -3314,7 +4340,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 artist = query_params.get('artist', [''])[0].strip()
                 if title:
                     matched, conf = match_track_to_youtube(title, artist)
-                    if matched and matched.get('id') and matched['id'] != video_id:
+                    if matched and matched.get('id') and matched['id'] != video_id and VALID_TRACK_ID_RE.match(matched['id']):
                         video_id = matched['id']
                         audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
 
@@ -3333,9 +4359,12 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
 
             # Two-attempt loop: if upstream returns 403 / 410 (URL expired), re-resolve stream URL automatically
             for attempt in range(2):
+                if not audio_url or not is_safe_stream_url(audio_url):
+                    self.send_error(403, "Audio stream destination disallowed")
+                    return
                 try:
                     upstream_req = urllib.request.Request(audio_url, headers=req_headers)
-                    with urllib.request.urlopen(upstream_req, timeout=12) as upstream_resp:
+                    with urllib.request.urlopen(upstream_req, timeout=10) as upstream_resp:
                         status_code = upstream_resp.status
                         self.send_response(status_code)
                         for header_name in ['Content-Type', 'Content-Range', 'Content-Length', 'Accept-Ranges']:
@@ -3347,11 +4376,17 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
                         self.end_headers()
 
+                        max_stream_bytes = 200 * 1024 * 1024  # 200 MB maximum audio stream size cap
+                        streamed_bytes = 0
                         chunk_size = 65536
                         while True:
                             try:
                                 chunk = upstream_resp.read(chunk_size)
                                 if not chunk:
+                                    break
+                                streamed_bytes += len(chunk)
+                                if streamed_bytes > max_stream_bytes:
+                                    print(f"[Stream Proxy] Stream size cap reached ({streamed_bytes} bytes), terminating.")
                                     break
                                 self.wfile.write(chunk)
                             except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
@@ -3389,18 +4424,37 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             return
 
         elif path == '/api/stream-url' or path == '/api/stream':
+            client_ip = self.get_client_ip()
+            if not STREAM_PROXY_RATE_LIMITER.is_allowed(client_ip):
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"error": "Too Many Requests"}')
+                return
+
             video_id = query_params.get('id', [''])[0].strip()
-            if not video_id:
+            if not video_id or not VALID_TRACK_ID_RE.match(video_id):
                 self.send_response(400)
                 self.end_headers()
-                self.wfile.write(b'{"error": "Video ID required"}')
+                self.wfile.write(b'{"error": "Invalid or missing video ID format"}')
                 return
 
             audio_url = get_youtube_audio_url(video_id)
-            if not audio_url:
+            if not audio_url or not is_safe_stream_url(audio_url):
+                with PLAYBACK_DIAGNOSTICS_LOCK:
+                    matching = [d for d in PLAYBACK_DIAGNOSTICS if d.get('video_id') == video_id]
+                    diag = matching[-1] if matching else None
+                cat = diag.get('category', 'not_found') if diag else 'not_found'
+                actionable = diag.get('message', 'Audio stream not found or extraction failed') if diag else 'Audio stream not found or extraction failed'
                 self.send_response(404)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
-                self.wfile.write(b'{"error": "Audio stream not found"}')
+                self.wfile.write(json.dumps({
+                    'error': 'Audio stream not found or invalid',
+                    'category': cat,
+                    'actionable_message': actionable,
+                    'video_id': video_id
+                }).encode('utf-8'))
                 return
 
             if path == '/api/stream':
@@ -3418,13 +4472,56 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({'url': audio_url}).encode('utf-8'))
                 return
 
+        elif path == '/api/diagnostics/playback':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            with PLAYBACK_DIAGNOSTICS_LOCK:
+                diags = list(PLAYBACK_DIAGNOSTICS)
+            self.wfile.write(json.dumps({'diagnostics': diags}).encode('utf-8'))
+            return
+
         # Serve static file using standard class
         super().do_GET()
 
     def do_POST(self):
-        path = self.path
-        content_length = int(self.headers.get('Content-Length', 0))
-        post_data = self.rfile.read(content_length).decode('utf-8')
+        if not self.is_safe_host_header():
+            self.send_error(400, "Invalid Host header (DNS rebinding protection)")
+            return
+
+        url_parsed = urllib.parse.urlparse(self.path)
+        path = url_parsed.path
+
+        if is_auth_required() and not self.check_access_token():
+            self.send_response(401)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('WWW-Authenticate', 'Bearer realm="AetherPlayer"')
+            self.end_headers()
+            self.wfile.write(b'{"error": "Unauthorized: Access token required"}')
+            return
+
+        if not self.is_csrf_safe():
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"error": "Forbidden: CSRF protection check failed"}')
+            return
+
+        content_length_str = self.headers.get('Content-Length', '0')
+        try:
+            content_length = int(content_length_str)
+            if content_length < 0:
+                self.send_error(400, "Negative Content-Length")
+                return
+            if content_length > 50 * 1024 * 1024:
+                self.send_error(413, "Payload Too Large")
+                return
+        except ValueError:
+            self.send_error(400, "Invalid Content-Length header")
+            return
+
+        post_data = self.rfile.read(content_length).decode('utf-8', errors='ignore')
 
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -3448,25 +4545,25 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         if path == '/api/history':
             try:
                 data = json.loads(post_data)
+                user_id = self.get_user_id()
                 
                 # Append to rolling weekly play history with timestamp for momentum decay ranking
                 append_weekly_play(data)
 
-                history = read_history()
+                history = read_history(user_id)
                 
                 # Remove prior entries of the same item ID to bubble it to the top of recents
                 item_id = data.get('id')
                 if item_id:
                     history = [h for h in history if h.get('id') != item_id]
                 
-                import time
                 data['timestamp'] = int(time.time())
                 history.insert(0, data)
                 
                 # Cap history log length
                 history = history[:200]
                 
-                write_history(history)
+                write_history(history, user_id)
                 self.wfile.write(b'{"success": true}')
             except Exception as e:
                 print("Failed to save history:", e)
@@ -3476,7 +4573,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         elif path == '/api/queue-session':
             try:
                 data = json.loads(post_data)
-                write_queue_session(data)
+                user_id = self.get_user_id()
+                write_queue_session(data, user_id)
                 self.wfile.write(b'{"success": true}')
             except Exception as e:
                 self.wfile.write(f'{{"success": false, "error": "{str(e)}"}}'.encode('utf-8'))
@@ -3485,17 +4583,123 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         elif path == '/api/settings':
             try:
                 data = json.loads(post_data)
-                config = read_config()
-                if 'spotifyClientId' in data: config['spotifyClientId'] = data['spotifyClientId']
-                if 'spotifyClientSecret' in data: config['spotifyClientSecret'] = data['spotifyClientSecret']
+                user_id = self.get_user_id()
+                config = read_config(user_id)
+                if 'spotifyClientId' in data:
+                    config['spotifyClientId'] = str(data['spotifyClientId']).strip()
+                if 'spotifyClientSecret' in data:
+                    val = str(data['spotifyClientSecret']).strip()
+                    if val and not val.startswith('•'):
+                        config['spotifyClientSecret'] = val
+                    elif val == '':
+                        config.pop('spotifyClientSecret', None)
+                if 'lastfmApiKey' in data:
+                    val = str(data['lastfmApiKey']).strip()
+                    if val and not val.startswith('•'):
+                        config['lastfmApiKey'] = val
+                    elif val == '':
+                        config.pop('lastfmApiKey', None)
+                if 'listenbrainzUsername' in data:
+                    config['listenbrainzUsername'] = str(data['listenbrainzUsername']).strip()
                 if 'username' in data: config['username'] = data['username']
                 if 'avatar' in data: config['avatar'] = data['avatar']
                 if 'currentTheme' in data: config['currentTheme'] = data['currentTheme']
                 if 'customThemes' in data: config['customThemes'] = data['customThemes']
-                write_config(config)
+                write_config(config, user_id)
                 self.wfile.write(b'{"success": true, "message": "Settings saved"}')
             except Exception as e:
                 self.wfile.write(f'{{"success": false, "error": "{str(e)}"}}'.encode('utf-8'))
+            return
+
+        elif path == '/api/playlist/retry-items':
+            try:
+                data = json.loads(post_data)
+                items = data.get('items', [])
+                recovered = []
+                seen_recovered_ids = set()
+                for it in items:
+                    title = it.get('title', '').strip()
+                    artist = it.get('artist', '').strip()
+                    item_id = it.get('id', '')
+                    matched = None
+                    if title:
+                        matched, conf = match_track_to_youtube(title, artist)
+                    elif item_id and len(item_id) == 11 and VALID_TRACK_ID_RE.match(item_id):
+                        matched = resolve_youtube_video(item_id)
+                    if matched and matched.get('id') and matched['id'] not in seen_recovered_ids:
+                        seen_recovered_ids.add(matched['id'])
+                        recovered.append(matched)
+                self.wfile.write(json.dumps({'success': True, 'recovered_tracks': recovered}).encode('utf-8'))
+            except Exception as e:
+                self.wfile.write(json.dumps({'success': False, 'error': str(e)}).encode('utf-8'))
+            return
+
+        elif path == '/api/spotify/pkce/verifier':
+            try:
+                data = json.loads(post_data)
+                state_key = data.get('state', '').strip()
+                verifier_val = data.get('verifier', '').strip()
+                if state_key and verifier_val:
+                    now = time.time()
+                    with PENDING_PKCE_LOCK:
+                        # Clean up stale entries (>600s)
+                        expired = [k for k, (_, ts) in PENDING_PKCE_VERIFIERS.items() if now - ts > 600]
+                        for k in expired:
+                            PENDING_PKCE_VERIFIERS.pop(k, None)
+                        PENDING_PKCE_VERIFIERS[state_key] = (verifier_val, now)
+                    self.wfile.write(b'{"success": true}')
+                else:
+                    self.wfile.write(b'{"success": false, "error": "Invalid state or verifier"}')
+            except Exception as e:
+                self.wfile.write(json.dumps({'success': False, 'error': str(e)}).encode('utf-8'))
+            return
+
+        elif path == '/api/spotify/pkce/token':
+            try:
+                data = json.loads(post_data)
+                code = data.get('code')
+                verifier = data.get('code_verifier')
+                redirect_uri = data.get('redirect_uri') or get_spotify_redirect_uri()
+                user_id = self.get_user_id()
+                config = read_config(user_id)
+                client_id = data.get('client_id') or config.get('spotifyClientId') or DEFAULT_SPOTIFY_CLIENT_ID
+                
+                if not code or not verifier or not client_id:
+                    self.wfile.write(b'{"success": false, "error": "Missing code, code_verifier, or client_id"}')
+                    return
+                
+                token_payload = urllib.parse.urlencode({
+                    'grant_type': 'authorization_code',
+                    'code': code,
+                    'redirect_uri': redirect_uri,
+                    'client_id': client_id,
+                    'code_verifier': verifier
+                }).encode('utf-8')
+                
+                token_req = urllib.request.Request(
+                    'https://accounts.spotify.com/api/token',
+                    data=token_payload,
+                    headers={'Content-Type': 'application/x-www-form-urlencoded'}
+                )
+                with urllib.request.urlopen(token_req, timeout=10) as token_res:
+                    token_data = json.loads(token_res.read().decode('utf-8'))
+                    
+                user_token = token_data.get('access_token')
+                refresh_token = token_data.get('refresh_token')
+                expires_in = token_data.get('expires_in', 3600)
+                
+                if user_token:
+                    config['spotifyUserAccessToken'] = user_token
+                    config['spotifyTokenExpiresAt'] = int(time.time()) + expires_in
+                    if refresh_token:
+                        config['spotifyUserRefreshToken'] = refresh_token
+                    write_config(config, user_id)
+                    self.wfile.write(json.dumps({"success": True, "expires_in": expires_in}).encode('utf-8'))
+                else:
+                    self.wfile.write(json.dumps({"success": False, "error": token_data.get("error_description", "Token exchange failed")}).encode('utf-8'))
+            except Exception as e:
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode('utf-8'))
+            return
 
         elif path == '/api/youtube/cookies':
             try:
@@ -3526,11 +4730,14 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
         elif path == '/api/backup':
             try:
                 data = json.loads(post_data)
-                with open(BACKUP_FILE, 'w', encoding='utf-8') as f:
+                user_id = self.get_user_id()
+                bfile = get_backup_file(user_id)
+                with open(bfile, 'w', encoding='utf-8') as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                 self.wfile.write(b'{"success": true, "message": "Backup stored"}')
             except Exception as e:
                 self.wfile.write(f'{{"success": false, "error": "{str(e)}"}}'.encode('utf-8'))
+            return
 
         elif path == '/api/export-playlists':
             try:
@@ -3544,9 +4751,11 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         playlists_data = json.loads(post_data)
                     except Exception:
                         pass
-                if playlists_data is None and os.path.exists(BACKUP_FILE):
+                user_id = self.get_user_id()
+                bfile = get_backup_file(user_id)
+                if playlists_data is None and os.path.exists(bfile):
                     try:
-                        with open(BACKUP_FILE, 'r', encoding='utf-8') as bf:
+                        with open(bfile, 'r', encoding='utf-8') as bf:
                             playlists_data = json.load(bf)
                     except Exception:
                         pass
@@ -3591,7 +4800,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 ext = os.path.splitext(orig_filename)[1]
                 if not ext:
                     ext = '.jpg'
-                import time, random
+                import random
                 safe_name = f"{'bg' if 'bg' in path else 'avatar'}-{int(time.time())}-{random.randint(1000,9999)}{ext}"
                 dest_path = os.path.join(UPLOADS_DIR, safe_name)
                 
@@ -3653,9 +4862,28 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             return
 
     def do_DELETE(self):
+        if not self.is_safe_host_header():
+            self.send_error(400, "Invalid Host header (DNS rebinding protection)")
+            return
+
         url_parsed = urllib.parse.urlparse(self.path)
         path = url_parsed.path
         query_params = urllib.parse.parse_qs(url_parsed.query)
+
+        if is_auth_required() and not self.check_access_token():
+            self.send_response(401)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('WWW-Authenticate', 'Bearer realm="AetherPlayer"')
+            self.end_headers()
+            self.wfile.write(b'{"error": "Unauthorized: Access token required"}')
+            return
+
+        if not self.is_csrf_safe():
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"error": "Forbidden: CSRF protection check failed"}')
+            return
 
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -3715,15 +4943,28 @@ def run_server(port=None):
     if port is None:
         port = int(os.environ.get('PORT', PORT))
     
+    # Allow configuring bind host via HOST environment variable (default: 127.0.0.1)
+    host = get_bind_host()
+
     class ReusableServer(BaseHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    server_address = ('', port)
+    server_address = (host, port)
     httpd = ReusableServer(server_address, AetherPlayerHandler)
-    print(f"AetherPlayer server is running on port {port}!")
-    print(f"  - Local access:   http://localhost:{port}")
-    print(f"  - Network access: http://{get_local_ip()}:{port}")
+    bind_desc = host if host else "127.0.0.1 (local loopback)"
+    print(f"AetherPlayer server is running on port {port} (bound to: {bind_desc})!")
+    print(f"  - Local access:   http://127.0.0.1:{port}")
+    if is_auth_required():
+        token = get_server_auth_token()
+        local_ip = get_local_ip()
+        print("\n========================================================")
+        print(f"[SECURITY] Non-loopback bind detected ({host}). Authentication is required.")
+        print(f"  - One-time Direct Login URL: http://{local_ip}:{port}/?token={token}")
+        print(f"  - Access Token: {token}")
+        print("========================================================\n")
+    elif not host or host == '0.0.0.0':
+        print(f"  - Network access: http://{get_local_ip()}:{port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

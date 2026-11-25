@@ -1048,6 +1048,38 @@
                     Remove All Downloads
                   </button>
                 </div>
+
+                <!-- YouTube Download & Cache Cookies Section -->
+                <div class="cookies-settings-box" style="margin-top: 20px; padding: 16px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--glass-border); border-radius: 12px;">
+                  <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
+                    <div>
+                      <h4 style="font-size: 0.95rem; margin-bottom: 4px; display: flex; align-items: center; gap: 8px;">
+                        YouTube Download Cookies
+                        <span id="cookiesStatusBadge" class="badge" style="font-size: 0.72rem; padding: 2px 8px; border-radius: 12px; background: rgba(255, 255, 255, 0.1);">Checking...</span>
+                      </h4>
+                      <p style="font-size: 0.8rem; color: var(--text-secondary); margin: 0; line-height: 1.4;">
+                        Bypasses "Sign in to confirm you're not a bot" errors when caching or downloading YouTube tracks.
+                      </p>
+                    </div>
+                  </div>
+                  <div style="display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap;">
+                    <input type="file" id="inputCookiesFile" accept=".txt" style="display: none;">
+                    <button class="btn btn-sm btn-outline" id="btnUploadCookies">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 14px; height: 14px; margin-right: 4px;">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                      </svg>
+                      Import cookies.txt
+                    </button>
+                    <button class="btn btn-sm btn-outline" id="btnPasteCookies">
+                      Paste Cookies
+                    </button>
+                    <button class="btn btn-sm btn-outline btn-danger-hover" id="btnClearCookies" style="display: none;">
+                      Remove Cookies
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1065,10 +1097,11 @@
               <div class="help-box">
                 <p><strong>How to get these?</strong></p>
                 <ol>
-                  <li>Go to the <a href="https://developer.spotify.com/dashboard" target="_blank">Spotify Developer
-                      Dashboard</a>.</li>
+                  <li>Go to the <a href="https://developer.spotify.com/dashboard" target="_blank">Spotify Developer Dashboard</a>.</li>
                   <li>Create an App named "AetherPlayer".</li>
-                  <li>Copy the <strong>Client ID</strong> and <strong>Client Secret</strong>.</li>
+                  <li>Add Redirect URI: <code>http://127.0.0.1:3000/api/spotify/callback</code> (or for desktop app: <code>http://127.0.0.1:38241/api/spotify/callback</code>). <em>Note: Spotify strictly requires <code>127.0.0.1</code>; <code>localhost</code> is rejected. For remote access, use an HTTPS tunnel/domain URI.</em></li>
+                  <li><strong>Dev Mode Notice:</strong> In <em>Users and Access</em>, add your Spotify account email address (required while your Spotify app is in Development Mode).</li>
+                  <li>Copy the <strong>Client ID</strong> and <strong>Client Secret</strong> below.</li>
                 </ol>
               </div>
 
@@ -1082,7 +1115,21 @@
                 <input type="password" id="spotifyClientSecret" placeholder="Paste your Client Secret here">
               </div>
 
+              <div class="form-group">
+                <label>Last.fm API Key (Optional Recommendation Source)</label>
+                <input type="password" id="lastfmApiKey" placeholder="Optional Last.fm API Key">
+              </div>
+
+              <div class="form-group">
+                <label>ListenBrainz Username (Optional Open Recommendation Source)</label>
+                <input type="text" id="listenbrainzUsername" placeholder="e.g. your_listenbrainz_handle">
+              </div>
+
               <button class="btn btn-primary" id="btnSaveSpotifySettings">Save Credentials</button>
+              <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-color, #333);">
+                <button class="btn btn-secondary" id="btnSpotifyPkce" type="button" style="width: 100%;">Connect Spotify Account (PKCE for Private Playlists)</button>
+                <div id="spotifyPkceStatus" style="font-size: 12px; margin-top: 6px; color: var(--text-secondary);"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -1214,6 +1261,15 @@
             <button class="queue-pill-btn active" id="btnToggleAutoplay" title="Toggle Endless Autoplay">
               <span class="autoplay-dot"></span> Autoplay: ON
             </button>
+          </div>
+
+          <!-- Recommendation Exploration Slider -->
+          <div class="queue-exploration-container" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; margin: 6px 0 10px 0; font-size: 11px;">
+            <span style="font-weight: 500; opacity: 0.85;" title="Adjust between familiar favorite vibes and wild discovery">Exploration:</span>
+            <span style="font-size: 10px; opacity: 0.6;">Familiar</span>
+            <input type="range" id="sliderExploration" min="0" max="100" value="50" style="flex: 1; accent-color: var(--primary-accent, #6366f1); height: 4px; cursor: pointer;">
+            <span style="font-size: 10px; opacity: 0.6;">Discovery</span>
+            <span id="valExploration" style="min-width: 28px; font-weight: 600; text-align: right; color: var(--primary-accent, #6366f1);">50%</span>
           </div>
 
           <!-- Section: Now Playing -->
@@ -1795,6 +1851,13 @@
         </button>
       </div>
       <div class="modal-body">
+        <button class="btn btn-outline btn-sm" id="btnModalCreatePlaylist" style="width: 100%; margin-bottom: 12px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px; font-weight: 600; border-style: dashed; border-color: rgba(255, 255, 255, 0.25);">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width: 16px; height: 16px;">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          Create New Playlist
+        </button>
         <ul class="modal-playlist-select" id="modalPlaylistSelect">
           <!-- Render playlists here to select -->
         </ul>
@@ -2394,7 +2457,7 @@
 
         <div class="jam-join-card">
           <div class="jam-join-input-group">
-            <input type="text" id="inputJamCode" placeholder="Enter code (e.g. JAM-8921)" maxlength="10" autocomplete="off">
+            <input type="text" id="inputJamCode" placeholder="Enter code (e.g. W7K3M9XP)" maxlength="16" autocomplete="off">
             <button class="btn btn-outline" id="btnJoinJamSession">Join</button>
           </div>
         </div>
@@ -2414,7 +2477,7 @@
         <div class="jam-code-card">
           <span class="jam-code-label">Room Passcode</span>
           <div class="jam-code-display-wrap">
-            <span class="jam-code-text" id="jamActiveCodeDisplay">JAM-XXXX</span>
+            <span class="jam-code-text" id="jamActiveCodeDisplay">JAM-XXXXXXXX</span>
             <button class="btn btn-sm btn-outline" id="btnCopyJamCode" title="Copy Room Code">Copy</button>
           </div>
           <button class="btn btn-sm btn-outline jam-invite-btn" id="btnCopyJamLink">
@@ -2452,13 +2515,24 @@
 
         <!-- Footer Actions -->
         <div class="jam-active-footer">
-          <button class="btn btn-danger btn-sm" id="btnLeaveJamSession">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <button class="btn btn-outline btn-sm" id="btnJamResync" title="Force resync audio with Jam room">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 14px; height: 14px;">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span>Resync</span>
+          </button>
+          <button class="btn btn-outline btn-sm" id="btnLeaveJamSession" title="Leave this session">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 14px; height: 14px;">
               <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
               <polyline points="16 17 21 12 16 7"></polyline>
               <line x1="21" y1="12" x2="9" y2="12"></line>
             </svg>
-            <span>Leave / End Jam</span>
+            <span>Leave Jam</span>
+          </button>
+          <button class="btn btn-danger btn-sm" id="btnEndJamSession" style="display: none;" title="End session for all listeners">
+            <span>End Jam</span>
           </button>
         </div>
       </div>

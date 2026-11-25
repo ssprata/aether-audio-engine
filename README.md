@@ -98,6 +98,46 @@ An Android build configuration is available under the `android/` directory. For 
 
 ---
 
+## Network Security & Remote Access (LAN, Tailscale & Reverse Proxies)
+
+By default, AetherPlayer binds strictly to loopback (`127.0.0.1:3000`), protecting against unauthorized local network access and DNS rebinding attacks.
+
+### Enabling Remote / LAN Access Safely
+
+To access AetherPlayer from other devices on your local network (Wi-Fi) or over a secure VPN like Tailscale:
+
+1. **Set `HOST` to your desired IP or interface**:
+   - To bind to all interfaces: `set HOST=0.0.0.0` (PowerShell: `$env:HOST="0.0.0.0"`, Linux/macOS: `export HOST="0.0.0.0"`).
+   - Or bind specifically to your Tailscale IP: `set HOST=100.x.y.z`.
+2. **Access Token Requirement**:
+   - When binding to any non-loopback host, AetherPlayer **automatically requires authentication** on all `/api/*`, `/uploads/*`, and WebSocket endpoints.
+   - On first run, a secure 32-byte cryptographic token is generated and saved to `.auth_token` (excluded from git).
+   - When the server starts, it prints a one-time direct login URL containing your token:
+     ```
+     One-time Direct Login URL: http://<ip>:3000/?token=<your-32-byte-token>
+     ```
+   - Opening this URL in your mobile or remote browser automatically sets a secure `HttpOnly`, `SameSite=Strict` cookie, authenticating your session without exposing the token in subsequent requests.
+
+### Running Behind a Reverse Proxy or Tunnel (Cloudflare Tunnel, Caddy, Nginx)
+
+If hosting behind a reverse proxy or tunnel:
+- **DNS Rebinding Protection (`ALLOWED_HOSTS`)**: Specify trusted domain names or Tailscale machine names:
+  ```bash
+  export ALLOWED_HOSTS="myplayer.tailscale.net,music.example.com"
+  ```
+- **Rate Limiting Behind Proxies (`TRUST_PROXIES`)**:
+  Rate limiting tracks client IPs to prevent API spam. By default, untrusted `X-Forwarded-For` headers are ignored to prevent spoofing. When running behind a trusted reverse proxy, enable forwarding:
+  ```bash
+  export TRUST_PROXIES=true
+  ```
+
+### Spotify OAuth (PKCE) on Remote Devices
+
+- **Local Machine**: Spotify PKCE authentication requires `http://127.0.0.1:3000/api/spotify/callback` configured in your Spotify Developer Dashboard. Spotify explicitly disallows `localhost`.
+- **Remote Devices / Mobile**: Spotify strictly forbids non-loopback HTTP redirects. To log in with Spotify PKCE from another device, you must access AetherPlayer through an HTTPS domain or tunnel (e.g., Cloudflare Tunnel or Tailscale Funnel) and register `https://<your-domain>/api/spotify/callback` in your Spotify Developer Dashboard.
+
+---
+
 ## License
 
 This project is licensed under the MIT License.

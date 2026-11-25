@@ -8494,7 +8494,10 @@ input:checked + .slider:before {
 .jam-active-footer {
   display: flex;
   justify-content: flex-end;
-  padding-top: 6px;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 

@@ -12,8 +12,11 @@ android/app/src/main/python/queue_session.json
 android/app/src/main/python/downloads/
 
 # User uploads (custom avatars & wallpapers)
+uploads/
+uploads/*
 public/uploads/*
 !public/uploads/.gitkeep
+android/app/src/main/python/uploads/
 android/app/src/main/python/public/uploads/*
 !android/app/src/main/python/public/uploads/.gitkeep
 
@@ -62,3 +65,29 @@ JamDestroyer.bat
 cookies.txt
 track_matches.json
 android/app/src/main/python/track_matches.json
+
+# Secrets, tokens, environment variables & auth
+.env
+.env.*
+*.env
+.auth_token
+*.token
+android/app/src/main/python/.auth_token
+android/app/src/main/python/cookies.txt
+
+# Per-user isolated sessions, configs & caches
+queue_session*.json
+config*.json
+history*.json
+playlists_backup*.json
+track_matches*.json
+weekly_plays*.json
+weekly_ranking_cache*.json
+offline_index*.json
+android/app/src/main/python/queue_session*.json
+android/app/src/main/python/config*.json
+android/app/src/main/python/history*.json
+android/app/src/main/python/playlists_backup*.json
+android/app/src/main/python/weekly_plays*.json
+android/app/src/main/python/weekly_ranking_cache*.json
+

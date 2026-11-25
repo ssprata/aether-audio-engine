@@ -1,0 +1,125 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isJamMember(jam) {
+      return isAuthenticated() && jam.members != null && (request.auth.uid in jam.members);
+    }
+
+    function isJamHost(jam) {
+      return isAuthenticated() && jam.hostId == request.auth.uid;
+    }
+
+    function isValidString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isValidPlayback(p) {
+      return p is map
+        && p.status in ['playing', 'paused']
+        && (p.positionMs is int || p.positionMs is number) && p.positionMs >= 0
+        && (p.seq is int || p.seq is number) && p.seq >= 1
+        && isValidString(p.updatedBy, 128)
+        && (
+          p.trackRef == null || (
+            p.trackRef is map
+            && isValidString(p.trackRef.id, 128)
+            && isValidString(p.trackRef.title, 256)
+            && isValidString(p.trackRef.artist, 256)
+            // Stream URLs must NEVER be stored in trackRef
+            && !('url' in p.trackRef)
+            && !('streamUrl' in p.trackRef)
+            && !('audioUrl' in p.trackRef)
+          )
+        );
+    }
+
+    // Accounts for CloudSync (AES-256 encrypted payload)
+    match /accounts/{accountKey} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // NTP Time sync for low-RTT latency estimation
+    match /time_sync/{userId} {
+      allow read, write: if isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Jams Collection
+    match /jams/{jamId} {
+      // Disallow collection-wide listing/queries; only direct get by room code
+      allow list: if false;
+      allow get: if isAuthenticated();
+
+      // Room Creation:
+      // - Must be authenticated
+      // - Host is the creator
+      // - Room code format
+      // - Initial valid playback object and size limits
+      allow create: if isAuthenticated()
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.jamId == jamId
+        && request.resource.data.jamId.size() >= 8
+        && request.resource.data.members is map
+        && request.resource.data.members.size() <= 20
+        && request.resource.data.members[request.auth.uid] != null
+        && request.resource.data.queue is list
+        && request.resource.data.queue.size() <= 100
+        && isValidPlayback(request.resource.data.playback);
+
+      // Room Updates:
+      // Case A: New participant joins room (adds self to members map only, cannot alter playback or queue or hostId)
+      // Case B: Existing participant updates playback, queue, or heartbeat
+      allow update: if isAuthenticated() && (
+        // Joining user:
+        (
+          !(request.auth.uid in resource.data.members)
+          && request.resource.data.members.size() <= 20
+          && request.resource.data.members[request.auth.uid] != null
+          && request.resource.data.members[request.auth.uid].id == request.auth.uid
+          // Joining user cannot modify playback or queue or hostId or end room
+          && request.resource.data.playback == resource.data.playback
+          && request.resource.data.queue == resource.data.queue
+          && request.resource.data.hostId == resource.data.hostId
+          && (!('status' in request.resource.data) || request.resource.data.status == resource.data.status)
+        )
+        ||
+        // Existing member:
+        (
+          isJamMember(resource.data)
+          && request.resource.data.members.size() <= 20
+          && (!('queue' in request.resource.data) || (request.resource.data.queue is list && request.resource.data.queue.size() <= 100))
+          // Playback seq must be monotonic
+          && (
+            !('playback' in request.resource.data)
+            || (
+              isValidPlayback(request.resource.data.playback)
+              && request.resource.data.playback.seq >= resource.data.playback.seq
+            )
+          )
+          // HostId change only allowed by current host or if current host left / is stale
+          && (
+            request.resource.data.hostId == resource.data.hostId
+            || isJamHost(resource.data)
+            || !(resource.data.hostId in request.resource.data.members)
+            || resource.data.members[resource.data.hostId] == null
+            || (request.time.toMillis() - resource.data.members[resource.data.hostId].lastSeen > 45000)
+          )
+          // Only host can set status to 'ended'
+          && (
+            !('status' in request.resource.data)
+            || request.resource.data.status != 'ended'
+            || isJamHost(resource.data)
+          )
+        )
+      );
+
+      // Deletion: Host or last member leaving
+      allow delete: if isJamHost(resource.data) || (isJamMember(resource.data) && resource.data.members.size() <= 1);
+    }
+  }
+}
