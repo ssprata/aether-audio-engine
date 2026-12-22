@@ -1,7 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('public', 'public'), ('icon.ico', '.')]
+import os
+
+public_datas = []
+for root, _, files in os.walk('public'):
+    rel_root = os.path.relpath(root, '.')
+    for fname in files:
+        if os.path.basename(root) == 'uploads' and fname != '.gitkeep':
+            continue
+        public_datas.append((os.path.join(root, fname), rel_root))
+
+datas = public_datas + [('icon.ico', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('webview')
