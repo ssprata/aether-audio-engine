@@ -124,6 +124,7 @@ const mockElement = () => ({
   appendChild: () => {},
   setAttribute: () => {},
   getAttribute: () => '',
+  getContext: () => null,
   querySelector: () => null,
   querySelectorAll: () => []
 });
@@ -168,7 +169,7 @@ const sandbox = {
     createElement: () => mockElement(),
     body: mockElement()
   },
-  navigator: { userAgent: 'node' },
+  navigator: { userAgent: 'node', onLine: true },
   location: { href: 'http://localhost:3000' },
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type; this.detail = detail; } }
@@ -393,8 +394,242 @@ assert.strictEqual(state.skippedArtists.has('Beloved Artist'), false, 'Naturally
 assert.strictEqual(state.skippedTrackIds.has('good_song_123'), false, 'Naturally completed track must NOT be marked skipped');
 console.log(' -> PASSED: Natural track completion preserves clean recommendation signals');
 
-console.log('\n============================================================');
-console.log('ALL 8 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
-console.log('============================================================\n');
+// ============================================================================
+// TEST 9: DJ Transition Blocking During Active Jam & Mobile Volume Curve
+// ============================================================================
+console.log('\n[Test 9] Testing DJ Transition blocking during Jam & 100% unity volume curve...');
+sandbox.window.AetherJam = { isActive: true };
+state.djTransitionEnabled = true;
+const AetherDjStudio = sandbox.AetherDjStudio || sandbox.window.AetherDjStudio;
+if (AetherDjStudio) {
+  AetherDjStudio.toggleDjTransitionMaster(true);
+  assert.strictEqual(state.djTransitionEnabled, false, 'DJ transitions must stay OFF while AetherJam.isActive is true');
+}
+sandbox.window.AetherJam = { isActive: false };
 
-process.exit(0);
+state.volume = 100;
+state.isMuted = false;
+sandbox.applyVolume();
+assert.strictEqual(AetherAudioEngine.masterGain.gain.value, 1.0, 'Volume 100% must set exact unity gain 1.0');
+
+// Verify mobile detection defaults initial volume to 100% when AndroidAudio is present
+sandbox.window.AndroidAudio = {};
+assert.strictEqual(sandbox.isMobileDevice(), true, 'AndroidAudio bridge must detect mobile device');
+assert.strictEqual(sandbox.getInitialVolume(), 100, 'Mobile initial volume must default to 100%');
+delete sandbox.window.AndroidAudio;
+console.log(' -> PASSED: DJ transitions blocked during Jam, mobile defaults 100%, and 100% volume yields unity gain 1.0');
+
+// ============================================================================
+// TEST 10: iTunes-fallback Spotify track routes via playProxyFallback, not /api/stream/proxy?id=itunes_...
+//          & Preview volume restore honors state.volume === 0
+// ============================================================================
+console.log('\n[Test 10] Testing Spotify iTunes-fallback routing & zero-volume preview restore...');
+let searchedUrls = [];
+const origFetch = sandbox.fetch;
+sandbox.fetch = (url, opts) => {
+  searchedUrls.push(String(url));
+  if (String(url).includes('/api/search')) {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve([{ id: 'dQw4w9WgXcQ', title: 'Blinding Lights', artist: 'The Weeknd' }])
+    });
+  }
+  return origFetch(url, opts);
+};
+state.downloadedTrackIds = new Set();
+state.smartCacheEnabled = false;
+sandbox.playSong({
+  id: 'itunes_1488408568',
+  title: 'Blinding Lights',
+  artist: 'The Weeknd',
+  platform: 'spotify',
+  isFallback: true,
+  duration: '3:20'
+}, 0, { silent: true });
+
+setTimeout(async () => {
+  assert(
+    searchedUrls.some(u => u.includes('/api/search') && u.includes('platform=youtube')),
+    'Non-11-char Spotify iTunes fallback track must resolve via /api/search instead of calling stream/proxy?id=itunes_...'
+  );
+  assert.strictEqual(
+    String(AetherAudioEngine.audioElement.src || '').includes('itunes_1488408568'),
+    false,
+    'Audio src must never be set to /api/stream/proxy?id=itunes_...'
+  );
+
+  // Zero-volume preview restore test
+  state.volume = 0;
+  state.isMuted = false;
+  state.isPlaying = true;
+  AetherPreviewController.playPreview('https://cdn.example.com/p.mp3', { title: 'Test' });
+  AetherPreviewController.stopPreview();
+  assert.strictEqual(AetherAudioEngine.masterGain.gain.value, 0, 'Preview stop must restore 0 volume instead of defaulting 0 || 70');
+  console.log(' -> PASSED: iTunes-fallback routing and zero-volume preview restore verified');
+
+  // ============================================================================
+  // TEST 11: NaN:NaN Time Format Guard & YouTube IFrame / Recovery Position Preservation
+  // ============================================================================
+  console.log('\n[Test 11] Testing NaN:NaN guard, progress loop fallback, and stream recovery seek...');
+  assert.strictEqual(sandbox.formatSeconds(NaN), '0:00', 'formatSeconds(NaN) must return 0:00');
+  assert.strictEqual(sandbox.formatSeconds(undefined), '0:00', 'formatSeconds(undefined) must return 0:00');
+  assert.strictEqual(sandbox.formatSeconds(null), '0:00', 'formatSeconds(null) must return 0:00');
+  assert.strictEqual(sandbox.formatSeconds(-5), '0:00', 'formatSeconds(-5) must return 0:00');
+  assert.strictEqual(sandbox.formatSeconds(Infinity), '0:00', 'formatSeconds(Infinity) must return 0:00');
+  assert.strictEqual(sandbox.formatSeconds(255), '4:15', 'formatSeconds(255) must return 4:15');
+
+  // Guard seekToPercentage(NaN) and AetherPlayer.seek(NaN)
+  state.duration = 255;
+  state.playbackPosition = 12;
+  seekToPercentage(NaN);
+  assert.strictEqual(state.playbackPosition, 12, 'seekToPercentage(NaN) must not overwrite playbackPosition with NaN');
+  sandbox.window.AetherPlayer.seek(NaN);
+  assert.strictEqual(state.playbackPosition, 12, 'AetherPlayer.seek(NaN) must not overwrite playbackPosition with NaN');
+
+  // Test runSmoothProgressLoop when ytPlayer.getCurrentTime() returns undefined/NaN
+  const domElements = {};
+  const origGetEl = sandbox.document.getElementById;
+  sandbox.document.getElementById = (id) => {
+    if (!domElements[id]) domElements[id] = mockElement();
+    return domElements[id];
+  };
+  let ytTimeReads = 0;
+  sandbox.__testSetYtTimeReads = () => { ytTimeReads++; };
+  vm.runInContext(`
+    ytPlayer = {
+      getCurrentTime: () => { __testSetYtTimeReads(); return undefined; },
+      loadVideoById: () => {},
+      playVideo: () => {},
+      pauseVideo: () => {},
+      stopVideo: () => {},
+      setVolume: () => {}
+    };
+    ytPlayerReady = true;
+    cachedPlayerCurrentTimeEl = null;
+    cachedMobileNpCurrentTimeEl = null;
+    cachedTimelineEl = null;
+    cachedMobileTimelineEl = null;
+    cachedMiniProgEl = null;
+    isUserSeeking = false;
+  `, sandbox);
+  state.currentPlaybackType = 'youtube';
+  state.playbackPosition = 12;
+  state.isPlaying = true;
+  sandbox.runSmoothProgressLoop();
+  assert(ytTimeReads >= 1, 'runSmoothProgressLoop must actually call ytPlayer.getCurrentTime() in youtube mode');
+  assert.strictEqual(state.playbackPosition, 12, 'runSmoothProgressLoop must preserve playbackPosition when ytPlayer.getCurrentTime() is undefined');
+  assert.strictEqual(domElements['playerCurrentTime'] && domElements['playerCurrentTime'].textContent, '0:12', 'playerCurrentTime must display 0:12 instead of NaN:NaN');
+
+  // Test playYouTubeTrack recovery preserves resume position when seekable expands on canplay
+  state._playSeq = (state._playSeq || 0) + 1;
+  state.isPlaying = true;
+  state.isUserPaused = false;
+  state.playbackPosition = 12.5;
+  state.duration = 255;
+  const deckAudio = AetherAudioEngine.getActiveDeck().audio;
+  deckAudio.readyState = 1;
+  let seekableEnd = 0;
+  deckAudio.seekable = { length: 1, start: () => 0, end: () => seekableEnd };
+  deckAudio.currentTime = 0;
+  await sandbox.playYouTubeTrack('dQw4w9WgXcQ', 12.5, { silent: true });
+
+  // onloadedmetadata fires while seekableEnd is 0 (< 12.5) -> should wait for canplay instead of losing target 12.5
+  deckAudio.duration = 255;
+  deckAudio.onloadedmetadata();
+  assert.strictEqual(deckAudio.currentTime, 0, 'onloadedmetadata waits when seekable end < pendingSeekTime');
+
+  // Seekable expands and oncanplay fires -> should snap cleanly to 12.5s
+  seekableEnd = 30;
+  deckAudio.readyState = 3;
+  deckAudio.oncanplay();
+  assert.strictEqual(deckAudio.currentTime, 12.5, 'oncanplay must apply pendingSeekTime=12.5 once seekable range covers it');
+
+  // Simulate premature EOF at 12.5s -> recovery reloads stream (currentTime resets to 0),
+  // progress loop must NOT clobber playbackPosition to 0 while _isRecoveringStream is true
+  deckAudio.ended = true;
+  const eofPromise = deckAudio.onended();
+  state.playbackPosition = 12.5;
+  sandbox.runSmoothProgressLoop();
+  assert.strictEqual(state.playbackPosition, 12.5, 'Progress loop must not clobber playbackPosition to 0 during stream recovery');
+  await eofPromise;
+
+  state.isPlaying = false;
+  sandbox.stopActivePlayback();
+
+  // Test: seekable < pendingSeekTime even when readyState >= 3 must wait for onprogress instead of clamping to 0:10
+  state._playSeq = (state._playSeq || 0) + 1;
+  state.isPlaying = true;
+  state.isUserPaused = false;
+  state.playbackPosition = 12.5;
+  state.duration = 255;
+  seekableEnd = 10.6;
+  deckAudio.readyState = 3;
+  deckAudio.currentTime = 0;
+  await sandbox.playYouTubeTrack('dQw4w9WgXcQ', 12.5, { silent: true });
+  deckAudio.oncanplay();
+  assert.strictEqual(deckAudio.currentTime, 0, 'oncanplay must NOT clamp to 10.6 when seekableEnd < pendingSeekTime even at readyState 3');
+  seekableEnd = 30;
+  deckAudio.onprogress();
+  assert.strictEqual(deckAudio.currentTime, 12.5, 'onprogress must apply pendingSeekTime=12.5 once seekable range covers it');
+
+  // Test: audio.onerror after 3 recoveries must do final 800ms retry at most ONCE, then fall back to YT IFrame (no infinite loop)
+  state._playSeq = (state._playSeq || 0) + 1;
+  state.isPlaying = true;
+  state.isUserPaused = false;
+  state.playbackPosition = 12.5;
+  state.currentSong = { id: 'errLoopVid1', title: 'Test', artist: 'Test', duration: '4:15', platform: 'youtube' };
+  let ytFallbackCalls = [];
+  let oldYtResumed = false;
+  sandbox.__testPushYtFallback = (vid, st) => { ytFallbackCalls.push({ vid, st }); };
+  sandbox.__testSetYtResumed = () => { oldYtResumed = true; };
+  vm.runInContext(`
+    ytPlayer = {
+      getCurrentTime: () => 12.5,
+      loadVideoById: (vid, st) => { __testPushYtFallback(vid, st); },
+      playVideo: () => { __testSetYtResumed(); },
+      pauseVideo: () => {},
+      stopVideo: () => {},
+      setVolume: () => {}
+    };
+    ytPlayerReady = true;
+  `, sandbox);
+  await sandbox.playYouTubeTrack('errLoopVid1', 12.5, { silent: true });
+  for (let i = 0; i < 5; i++) {
+    if (typeof deckAudio.onerror === 'function') {
+      await deckAudio.onerror();
+    }
+  }
+  assert.strictEqual(ytFallbackCalls.length, 1, 'audio.onerror must fall back to YT IFrame after bounded retries instead of looping infinitely');
+  assert.strictEqual(ytFallbackCalls[0].vid, 'errLoopVid1');
+  assert.strictEqual(ytFallbackCalls[0].st, 12.5, 'IFrame fallback must preserve 12.5s resume position');
+
+  // Test: onPlayerStateChange PAUSED/ENDED must be ignored when active playback is HTML5 audio
+  state.currentPlaybackType = 'audio';
+  state.isPlaying = true;
+  state.isUserPaused = false;
+  oldYtResumed = false;
+  sandbox.YT = { PlayerState: { PLAYING: 1, PAUSED: 2, ENDED: 0 } };
+  sandbox.onPlayerStateChange({ data: 2 });
+  await new Promise(r => setTimeout(r, 120));
+  assert.strictEqual(oldYtResumed, false, 'Stale YT PAUSED event must NOT resume old YouTube video while audio mode is active');
+  const prevSong = state.currentSong;
+  sandbox.onPlayerStateChange({ data: 0 });
+  assert.strictEqual(state.currentSong, prevSong, 'Stale YT ENDED event must NOT advance track while audio mode is active');
+
+  // Test: playSong resets playbackPosition and safely parses malformed durations without NaN
+  state.playbackPosition = 99;
+  sandbox.playSong({ id: 'badDurTrack1', title: 'Bad Dur', artist: 'A', duration: '--:--', platform: 'youtube' }, 0, { silent: true });
+  assert.strictEqual(state.playbackPosition, 0, 'playSong must reset playbackPosition to 0 when startTime is omitted');
+  assert.strictEqual(Number.isFinite(state.duration) && state.duration > 0, true, 'playSong must never set state.duration to NaN');
+
+  state.isPlaying = false;
+  sandbox.stopActivePlayback();
+  sandbox.document.getElementById = origGetEl;
+  console.log(' -> PASSED: NaN:NaN guard, progress loop fallback, and stream recovery seek verified');
+
+  console.log('\n============================================================');
+  console.log('ALL 11 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
+  console.log('============================================================\n');
+  process.exit(0);
+}, 30);

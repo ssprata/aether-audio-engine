@@ -73,7 +73,11 @@ def is_safe_redirect_url(url):
             'youtube.com',
             'youtu.be',
             'soundcloud.com',
-            'spotify.com'
+            'spotify.com',
+            'spotify.link',
+            'spoti.fi',
+            'spotify.app.link',
+            'app.link'
         )
         return hostname in allowed_domains or any(hostname.endswith('.' + d) for d in allowed_domains)
     except Exception:
@@ -1092,7 +1096,7 @@ def search_itunes_catalog(query, limit=20):
                 'platform': 'spotify',
                 'previewUrl': preview,
                 'albumName': item.get('collectionName', ''),
-                'isFallback': True
+                'isFallback': False
             })
         return tracks
     except Exception as e:
@@ -1212,6 +1216,63 @@ def match_track_to_youtube(title, artist, target_duration_sec=None):
     confidence = max(0.0, min(1.0, best_score))
     return best_match, round(confidence, 2)
 
+def search_spotify_catalog_fallback(query, limit=20):
+    """Fallback Spotify catalog search without Premium/API: combines YouTube Music official songs with iTunes catalog."""
+    combined = []
+    seen_keys = set()
+
+    try:
+        yt_songs = ytmusic.search(query, filter="songs", limit=min(limit, 12))
+        for item in yt_songs:
+            vid = item.get('videoId')
+            title = item.get('title')
+            if not vid or not title:
+                continue
+            artists_list = item.get('artists') or []
+            artist_str = ", ".join([a.get('name', '') for a in artists_list if a.get('name')]) or 'Unknown Artist'
+            thumbs = item.get('thumbnails') or []
+            thumb = thumbs[-1].get('url', '') if thumbs else ''
+            dur_str = item.get('duration') or (format_duration_ms(item['duration_seconds'] * 1000) if item.get('duration_seconds') else '3:00')
+            album_info = item.get('album') if isinstance(item.get('album'), dict) else {}
+            t_key = normalize_track_key(title, artist_str)
+            if t_key in seen_keys:
+                continue
+            seen_keys.add(t_key)
+            combined.append({
+                'id': vid,
+                'title': title,
+                'artist': artist_str,
+                'duration': dur_str,
+                'thumbnail': thumb or 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=200&auto=format&fit=crop',
+                'url': f"https://music.youtube.com/watch?v={vid}",
+                'platform': 'spotify',
+                'isFallback': True,
+                'albumId': album_info.get('id'),
+                'albumName': album_info.get('name')
+            })
+    except Exception as e:
+        print(f"[Spotify fallback YTMusic song search error] {e}")
+
+    itunes_results = search_itunes_catalog(query, limit=limit)
+    for item in itunes_results:
+        t_key = normalize_track_key(item.get('title', ''), item.get('artist', ''))
+        if t_key in seen_keys:
+            continue
+        seen_keys.add(t_key)
+        combined.append(item)
+        if len(combined) >= limit:
+            break
+
+    if combined:
+        return combined[:limit]
+
+    yt_results = search_youtube(query + ' spotify', limit=15)
+    for song in yt_results:
+        song['platform'] = 'spotify'
+        song['isFallback'] = True
+        song['title'] = re.sub(r'spotify|official video|lyric video|audio', '', song['title'], flags=re.I).strip()
+    return yt_results
+
 # Search Spotify (with automatic metadata & catalog fallback for non-Premium accounts)
 def search_spotify(query, limit=20):
     config = read_config()
@@ -1245,28 +1306,18 @@ def search_spotify(query, limit=20):
             if tracks:
                 return tracks
         except Exception as err:
-            print(f"[Spotify API Search note: {err}] Falling back to iTunes/YouTube Music catalog...")
+            print(f"[Spotify API Search note: {err}] Falling back to catalog search...")
 
-    # Fallback 1: High-fidelity iTunes Catalog Search (free, no auth required, official artwork & previews)
-    itunes_results = search_itunes_catalog(query, limit=limit)
-    if itunes_results:
-        return itunes_results
-
-    # Fallback 2: YouTube Music search formatted as Spotify metadata
-    yt_results = search_youtube(query + ' spotify', limit=15)
-    for song in yt_results:
-        song['platform'] = 'spotify'
-        song['isFallback'] = True
-        song['title'] = re.sub(r'spotify|official video|lyric video|audio', '', song['title'], flags=re.I).strip()
-    return yt_results
+    return search_spotify_catalog_fallback(query, limit=limit)
 
 
 # Regex to match URLs
 YOUTUBE_VIDEO_RE = re.compile(r'(?:youtube\.com/watch\S*v=|youtu\.be/|youtube\.com/shorts/|music\.youtube\.com/watch\S*v=)([a-zA-Z0-9_-]{11})')
 YOUTUBE_PLAYLIST_RE = re.compile(r'[&?]list=([a-zA-Z0-9_-]+)')
 
-SPOTIFY_TRACK_RE = re.compile(r'open\.spotify\.com/track/([a-zA-Z0-9]+)')
-SPOTIFY_PLAYLIST_RE = re.compile(r'open\.spotify\.com/playlist/([a-zA-Z0-9]+)')
+SPOTIFY_TRACK_RE = re.compile(r'(?:open\.spotify\.com/(?:intl-[a-zA-Z0-9-]+/)?track/|spotify:track:)([a-zA-Z0-9]+)')
+SPOTIFY_PLAYLIST_RE = re.compile(r'(?:open\.spotify\.com/(?:intl-[a-zA-Z0-9-]+/)?playlist/|spotify:playlist:)([a-zA-Z0-9]+)')
+SPOTIFY_ALBUM_RE = re.compile(r'(?:open\.spotify\.com/(?:intl-[a-zA-Z0-9-]+/)?album/|spotify:album:)([a-zA-Z0-9]+)')
 
 SOUNDCLOUD_TRACK_RE = re.compile(r'soundcloud\.com/([a-zA-Z0-9_-]+)/(?!sets/|discover|stream|upload|search|terms|privacy|pages)([a-zA-Z0-9_-]+)')
 SOUNDCLOUD_PLAYLIST_RE = re.compile(r'soundcloud\.com/([a-zA-Z0-9_-]+)/sets/([a-zA-Z0-9_-]+)')
@@ -1672,10 +1723,16 @@ def resolve_spotify_track(track_id):
             data = json.loads(m.group(1))
             entity = data.get('props', {}).get('pageProps', {}).get('state', {}).get('data', {}).get('entity', {})
             if entity:
-                title = entity.get('title', 'Spotify Track')
-                artist = entity.get('subtitle', 'Unknown Artist')
+                title = entity.get('title') or entity.get('name') or 'Spotify Track'
+                artists_list = entity.get('artists') or []
+                artist = entity.get('subtitle') or ", ".join([a.get('name', '') for a in artists_list if isinstance(a, dict) and a.get('name')]) or 'Unknown Artist'
                 duration_ms = entity.get('duration', 180000)
-                cover_art = entity.get('coverArt', {}).get('sources', [{}])[0].get('url', '')
+                cover_sources = (entity.get('coverArt') or {}).get('sources', []) or (entity.get('visualIdentity') or {}).get('image', [])
+                if cover_sources:
+                    cover_sources_sorted = sorted(cover_sources, key=lambda im: im.get('maxWidth', 0) or im.get('width', 0), reverse=True)
+                    cover_art = cover_sources_sorted[0].get('url', '')
+                else:
+                    cover_art = ''
                 preview_url = entity.get('audioPreview', {}).get('url') if entity.get('audioPreview') else None
                 return {
                     'id': track_id,
@@ -1766,7 +1823,7 @@ def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
         try:
             import yt_dlp
             ydl_opts = {
-                'format': '139/140/bestaudio[ext=m4a]/bestaudio/best',
+                'format': '140/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/139/bestaudio/best',
                 'quiet': True,
                 'no_warnings': True,
                 'skip_download': True,
@@ -1800,11 +1857,12 @@ def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
                 leader_event.set()
                 del _YOUTUBE_RESOLVE_LOCKS[video_id]
 
-def scrape_spotify_embed_playlist(playlist_id, limit=100):
+def scrape_spotify_embed_entity(entity_type, entity_id, limit=100):
+    """Scrape public Spotify embed page (__NEXT_DATA__) for playlists or albums without API auth or Premium."""
     try:
-        url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
+        url = f"https://open.spotify.com/embed/{entity_type}/{entity_id}"
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         }
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as res:
@@ -1819,8 +1877,15 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
         if not entity:
             return None
 
-        name = entity.get('title') or entity.get('name') or 'Imported Spotify Playlist'
-        cover_art = entity.get('coverArt', {}).get('sources', [{}])[0].get('url', '')
+        default_name = 'Imported Spotify Album' if entity_type == 'album' else ('Spotify Artist' if entity_type == 'artist' else 'Imported Spotify Playlist')
+        name = entity.get('title') or entity.get('name') or default_name
+        subtitle = entity.get('subtitle') or ''
+        cover_sources = (entity.get('coverArt') or {}).get('sources', []) or (entity.get('visualIdentity') or {}).get('image', [])
+        if cover_sources:
+            cover_sources_sorted = sorted(cover_sources, key=lambda im: im.get('maxWidth', 0) or im.get('width', 0), reverse=True)
+            cover_art = cover_sources_sorted[0].get('url', '')
+        else:
+            cover_art = ''
         track_list = entity.get('trackList', [])
 
         tracks = []
@@ -1833,7 +1898,7 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
             total_encountered += 1
             t_id = t.get('uri', '').replace('spotify:track:', '') or t.get('id', '')
             t_title = t.get('title', '')
-            t_artist = t.get('subtitle', 'Unknown Artist')
+            t_artist = t.get('subtitle') or (name if entity_type == 'artist' else (subtitle if entity_type == 'album' else '')) or 'Unknown Artist'
             duration_ms = t.get('duration', 180000)
             preview_url = t.get('audioPreview', {}).get('url') if t.get('audioPreview') else None
 
@@ -1848,7 +1913,7 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
                 seen_track_ids.add(t_id)
             seen_track_keys.add(t_key)
 
-            tracks.append({
+            track_obj = {
                 'id': t_id,
                 'title': t_title,
                 'artist': t_artist,
@@ -1857,28 +1922,42 @@ def scrape_spotify_embed_playlist(playlist_id, limit=100):
                 'url': f"https://open.spotify.com/track/{t_id}",
                 'platform': 'spotify',
                 'previewUrl': preview_url
-            })
+            }
+            if entity_type == 'album':
+                track_obj['album'] = name
+                track_obj['albumId'] = entity_id
+                track_obj['albumName'] = name
+            tracks.append(track_obj)
             if len(tracks) >= limit:
                 break
 
         if tracks:
             return {
                 'name': name,
+                'artist': subtitle,
+                'thumbnail': cover_art,
                 'tracks': tracks,
                 'total_encountered': total_encountered,
                 'imported_count': len(tracks),
                 'failed_items': failed_items
             }
     except Exception as e:
-        print("Spotify embed playlist scrape failed:", e)
+        print(f"Spotify embed {entity_type} scrape failed:", e)
     return None
+
+def scrape_spotify_embed_playlist(playlist_id, limit=100):
+    return scrape_spotify_embed_entity('playlist', playlist_id, limit=limit)
+
+def scrape_spotify_embed_album(album_id, limit=100):
+    return scrape_spotify_embed_entity('album', album_id, limit=limit)
 
 def resolve_spotify_playlist(playlist_id, limit=500, user_id=None):
     config = read_config(user_id)
     client_id = config.get('spotifyClientId')
     client_secret = config.get('spotifyClientSecret')
     token = get_spotify_user_token(user_id) or get_spotify_access_token(client_id, client_secret)
-    
+    api_error_result = None
+
     if token:
         try:
             url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
@@ -1960,27 +2039,30 @@ def resolve_spotify_playlist(playlist_id, limit=500, user_id=None):
             except Exception:
                 pass
             if he.code == 403 or 'user not registered' in err_body.lower():
-                return {
+                api_error_result = {
                     'name': 'Spotify Playlist',
                     'tracks': [],
-                    'error': 'Spotify Developer Mode Restriction: Your Spotify App is in Development Mode. Only Spotify accounts explicitly added under "Users and Access" in your Spotify Developer Dashboard can access this. Add your email at developer.spotify.com/dashboard.',
+                    'error': 'Spotify Developer Mode Restriction: Public playlists still import without Premium, but private playlists require a Spotify Premium Developer app or making the playlist public.',
                     'dev_mode_restricted': True
                 }
             elif he.code == 404:
-                return {
+                api_error_result = {
                     'name': 'Spotify Playlist',
                     'tracks': [],
-                    'error': 'Spotify playlist not found or private. For private playlists, connect via Spotify PKCE in settings.',
+                    'error': 'Spotify playlist not found or private. Make sure the playlist is set to Public (or connect Spotify PKCE in Settings).',
                     'is_private': True
                 }
             print("Spotify API playlist fetch failed, falling back to embed scrape:", he)
         except Exception as e:
             print("Spotify API playlist fetch failed, falling back to embed scrape:", e)
 
-    # Fallback: scrape Spotify playlist via embed without requiring API credentials
+    # Always try public Spotify embed scraping before giving up (works without Spotify Premium or API keys!)
     embed_res = scrape_spotify_embed_playlist(playlist_id, limit=limit)
     if embed_res and embed_res.get('tracks'):
         return embed_res
+
+    if api_error_result:
+        return api_error_result
 
     return None
 
@@ -2600,10 +2682,26 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             if not video_id or not VALID_TRACK_ID_RE.match(video_id):
                 self.send_error(400, "Invalid video ID format")
                 return
-            audio_url = get_youtube_audio_url(video_id)
+            audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
             if audio_url and is_safe_stream_url(audio_url):
+                ct = 'audio/mp4'
+                cl = None
+                try:
+                    head_headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    }
+                    if upstream_headers:
+                        head_headers.update(upstream_headers)
+                    head_req = urllib.request.Request(audio_url, headers=head_headers, method='HEAD')
+                    with urllib.request.urlopen(head_req, timeout=5) as head_resp:
+                        ct = head_resp.headers.get('Content-Type') or ct
+                        cl = head_resp.headers.get('Content-Length')
+                except Exception:
+                    pass
                 self.send_response(200)
-                self.send_header('Content-Type', 'audio/mp4')
+                self.send_header('Content-Type', ct)
+                if cl and cl.isdigit():
+                    self.send_header('Content-Length', cl)
                 self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
@@ -3320,7 +3418,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(b'{"error": "URL required"}')
                 return
 
-            if not is_safe_redirect_url(url):
+            is_spotify_uri = bool(re.match(r'^spotify:(?:track|playlist|album):[a-zA-Z0-9]+$', url))
+            if not is_spotify_uri and not is_safe_redirect_url(url):
                 self.send_response(400)
                 self.end_headers()
                 self.wfile.write(b'{"error": "Target URL host is not permitted"}')
@@ -3337,8 +3436,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 except (ValueError, TypeError):
                     limit_val = 100
 
-            # Resolve redirects first (e.g. mobile soundcloud or youtu.be links)
-            if 'on.soundcloud.com' in url or 'youtu.be' in url:
+            # Resolve redirects first (e.g. mobile soundcloud, youtu.be, spotify.link, spoti.fi)
+            if any(d in url for d in ('on.soundcloud.com', 'youtu.be', 'spotify.link', 'spoti.fi')):
                 url = resolve_redirect(url)
                 
             self.send_response(200)
@@ -3375,6 +3474,23 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     }).encode('utf-8'))
                 else:
                     self.wfile.write(b'{"error": "Failed to resolve Spotify playlist"}')
+                return
+
+            # 2b. Spotify Album Link (import as playlist without Premium)
+            elif SPOTIFY_ALBUM_RE.search(url):
+                album_id = SPOTIFY_ALBUM_RE.search(url).group(1)
+                res_album = scrape_spotify_embed_album(album_id, limit=limit_val)
+                if res_album and res_album.get('tracks'):
+                    self.wfile.write(json.dumps({
+                        'type': 'playlist',
+                        'name': res_album['name'],
+                        'songs': res_album['tracks'],
+                        'total_encountered': res_album.get('total_encountered', len(res_album['tracks'])),
+                        'imported_count': res_album.get('imported_count', len(res_album['tracks'])),
+                        'failed_items': res_album.get('failed_items', [])
+                    }).encode('utf-8'))
+                else:
+                    self.wfile.write(b'{"error": "Failed to resolve Spotify album"}')
                 return
                 
             # 3. YouTube Playlist / Mix Link
@@ -3499,24 +3615,26 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 albums = []
                 artists = []
                 
-                # Spotify search
+                # Spotify search (with guaranteed catalog/YouTube Music fallback when API fails or returns 403)
                 if 'spotify' in platforms:
                     config = read_config()
                     client_id = config.get('spotifyClientId')
                     client_secret = config.get('spotifyClientSecret')
-                    token = get_spotify_access_token(client_id, client_secret)
+                    token = get_spotify_user_token(self.get_user_id()) or get_spotify_access_token(client_id, client_secret)
+                    spotify_api_ok = False
                     
                     if token:
                         try:
-                            url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(q)}&type=track,album,artist&limit=15"
+                            url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(q)}&type=track,album,artist&limit=10"
                             req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
                             with urllib.request.urlopen(req, timeout=8) as res:
                                 data = json.loads(res.read().decode('utf-8'))
                                 
+                            sp_tracks = []
                             for t in data.get('tracks', {}).get('items', []):
                                 artists_str = ", ".join([a['name'] for a in t['artists']])
                                 thumbnail = t['album']['images'][0]['url'] if t['album']['images'] else ''
-                                tracks.append({
+                                sp_tracks.append({
                                     'id': t['id'],
                                     'title': t['name'],
                                     'artist': artists_str,
@@ -3529,10 +3647,11 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                     'albumName': t.get('album', {}).get('name')
                                 })
                                 
+                            sp_albums = []
                             for al in data.get('albums', {}).get('items', []):
                                 al_artists = ", ".join([a['name'] for a in al['artists']])
                                 al_thumb = al['images'][0]['url'] if al['images'] else ''
-                                albums.append({
+                                sp_albums.append({
                                     'id': al['id'],
                                     'title': al['name'],
                                     'artist': al_artists,
@@ -3543,9 +3662,10 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                     'type': 'album'
                                 })
                                 
+                            sp_artists = []
                             for art in data.get('artists', {}).get('items', []):
                                 art_thumb = art['images'][0]['url'] if art['images'] else ''
-                                artists.append({
+                                sp_artists.append({
                                     'id': art['id'],
                                     'title': art['name'],
                                     'thumbnail': art_thumb,
@@ -3553,17 +3673,19 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                     'platform': 'spotify',
                                     'type': 'artist'
                                 })
+
+                            if sp_tracks or sp_albums or sp_artists:
+                                tracks.extend(sp_tracks)
+                                albums.extend(sp_albums)
+                                artists.extend(sp_artists)
+                                spotify_api_ok = True
                         except Exception as e:
-                            print("Spotify type=all search failed:", e)
-                    else:
-                        # Fallback for Spotify when credentials not set - fallback to YouTube Music
+                            print("Spotify type=all search failed, using catalog fallback:", e)
+
+                    if not spotify_api_ok:
+                        # Fallback for Spotify when API is unconfigured or restricted (403/Dev Mode/No Premium)
                         try:
-                            yt_tracks = search_youtube(q + ' spotify', limit=15)
-                            for song in yt_tracks:
-                                song['platform'] = 'spotify'
-                                song['isFallback'] = True
-                                song['title'] = re.sub(r'spotify|official video|lyric video|audio', '', song['title'], flags=re.I).strip()
-                                tracks.append(song)
+                            tracks.extend(search_spotify_catalog_fallback(q, limit=15))
                             
                             yt_albums = ytmusic.search(q, filter="albums", limit=10)
                             for al in yt_albums:
@@ -3915,7 +4037,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             self.send_header('Access-Control-Allow-Origin', '*')
             self.end_headers()
             
-            # Fetch Spotify album if credentials are set and it is a Spotify ID
+            # Fetch Spotify album (with embed fallback when API is restricted/no Premium)
             if platform == 'spotify':
                 config = read_config()
                 client_id = config.get('spotifyClientId')
@@ -3962,11 +4084,22 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         self.wfile.write(json.dumps(res_obj).encode('utf-8'))
                         return
                     except Exception as e:
-                        print("Failed to fetch Spotify album:", e)
-                        self.wfile.write(json.dumps({'error': f'Failed to fetch Spotify album: {str(e)}'}).encode('utf-8'))
+                        print("Failed to fetch Spotify album via API, trying embed fallback:", e)
+
+                if is_spotify_id:
+                    embed_album = scrape_spotify_embed_album(album_id, limit=100)
+                    if embed_album and embed_album.get('tracks'):
+                        res_obj = {
+                            'title': embed_album['name'],
+                            'artist': embed_album.get('artist', ''),
+                            'thumbnail': embed_album.get('thumbnail', ''),
+                            'platform': 'spotify',
+                            'year': '',
+                            'tracks': embed_album['tracks']
+                        }
+                        self.wfile.write(json.dumps(res_obj).encode('utf-8'))
                         return
-                elif is_spotify_id:
-                    self.wfile.write(b'{"error": "Spotify API credentials are required to load this Spotify album."}')
+                    self.wfile.write(b'{"error": "Could not load this Spotify album."}')
                     return
                 
             # YouTube Music album retrieval (also fallback for proxied Spotify albums)
@@ -3989,6 +4122,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         'thumbnail': thumbnail,
                         'url': f"https://music.youtube.com/watch?v={t.get('videoId')}",
                         'platform': platform if platform == 'spotify' else 'youtube',
+                        'isFallback': True if platform == 'spotify' else False,
                         'album': album_data.get('title'),
                         'albumId': album_data.get('albumId') or album_id,
                         'albumName': album_data.get('title')
@@ -4029,7 +4163,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 config = read_config()
                 client_id = config.get('spotifyClientId')
                 client_secret = config.get('spotifyClientSecret')
-                token = get_spotify_access_token(client_id, client_secret)
+                token = get_spotify_user_token(self.get_user_id()) or get_spotify_access_token(client_id, client_secret)
                 
                 is_spotify_id = artist_id and len(artist_id) == 22 and artist_id.isalnum()
                 
@@ -4118,10 +4252,15 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     except Exception as e:
                         print("Spotify artist fetch failed:", e)
                         
-                # Fallback: Spotify not configured or failed - fetch using YouTube Music and label as Spotify
+                # Fallback: Spotify not configured or failed - try Spotify embed artist scrape + YouTube Music
+                embed_artist = None
+                if is_spotify_id:
+                    embed_artist = scrape_spotify_embed_entity('artist', artist_id, limit=20)
+                    if embed_artist and not name:
+                        name = embed_artist.get('name') or ''
                 try:
                     # Search YTMusic for artist by name
-                    search_results = ytmusic.search(name, filter="artists", limit=1)
+                    search_results = ytmusic.search(name, filter="artists", limit=1) if name else []
                     if search_results:
                         yt_artist_id = search_results[0].get('browseId')
                         artist_data = ytmusic.get_artist(yt_artist_id)
@@ -4164,17 +4303,30 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         res_obj = {
                             'id': yt_artist_id,
                             'name': artist_data.get('name', name),
-                            'thumbnail': artist_data.get('thumbnails', [{}])[-1].get('url', '') if artist_data.get('thumbnails') else '',
+                            'thumbnail': artist_data.get('thumbnails', [{}])[-1].get('url', '') if artist_data.get('thumbnails') else (embed_artist.get('thumbnail', '') if embed_artist else ''),
                             'platform': 'spotify',
                             'followers': artist_data.get('subscribers', 'Fallback Profile'),
                             'description': artist_data.get('description', 'Spotify proxy profile via YouTube Music'),
-                            'tracks': tracks,
+                            'tracks': tracks if tracks else (embed_artist.get('tracks', []) if embed_artist else []),
                             'albums': albums
                         }
                         self.wfile.write(json.dumps(res_obj).encode('utf-8'))
                         return
                 except Exception as fallback_err:
                     print("Artist spotify fallback error:", fallback_err)
+
+                if embed_artist and embed_artist.get('tracks'):
+                    self.wfile.write(json.dumps({
+                        'id': artist_id,
+                        'name': embed_artist.get('name', name),
+                        'thumbnail': embed_artist.get('thumbnail', ''),
+                        'platform': 'spotify',
+                        'followers': '',
+                        'description': 'Spotify Artist (Embed Profile)',
+                        'tracks': embed_artist.get('tracks', []),
+                        'albums': []
+                    }).encode('utf-8'))
+                    return
                 
                 # Ultimate fallback
                 self.wfile.write(json.dumps({
@@ -4333,7 +4485,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     if matched and matched.get('id') and VALID_TRACK_ID_RE.match(matched['id']):
                         video_id = matched['id']
 
-            audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
+            force_refresh_flag = query_params.get('refresh', ['0'])[0] in ('1', 'true', 'True')
+            audio_url, upstream_headers = get_youtube_audio_url(video_id, force_refresh=force_refresh_flag, return_headers=True)
             if not audio_url:
                 # Fallback: if initial video_id fails and title/artist are given, try alternative YouTube match
                 title = query_params.get('title', [''])[0].strip()
@@ -4342,7 +4495,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     matched, conf = match_track_to_youtube(title, artist)
                     if matched and matched.get('id') and matched['id'] != video_id and VALID_TRACK_ID_RE.match(matched['id']):
                         video_id = matched['id']
-                        audio_url, upstream_headers = get_youtube_audio_url(video_id, return_headers=True)
+                        audio_url, upstream_headers = get_youtube_audio_url(video_id, force_refresh=force_refresh_flag, return_headers=True)
 
             if not audio_url:
                 self.send_error(404, "Audio stream not found")
@@ -4354,48 +4507,201 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             if upstream_headers:
                 req_headers.update(upstream_headers)
             range_header = self.headers.get('Range')
+            has_range_request = False
+            initial_start = 0
+            initial_end = ''
             if range_header:
                 req_headers["Range"] = range_header
+                rm = re.match(r'bytes\s*=\s*(\d+)-(\d*)', range_header.strip(), re.IGNORECASE)
+                if rm:
+                    has_range_request = True
+                    initial_start = int(rm.group(1))
+                    initial_end = rm.group(2) or ''
 
-            # Two-attempt loop: if upstream returns 403 / 410 (URL expired), re-resolve stream URL automatically
-            for attempt in range(2):
+            # Stream with seamless mid-stream byte-range continuation & safe header tracking
+            # (never send HTTP headers or error responses after body bytes have started)
+            headers_sent = False
+            bytes_sent = 0
+            expected_total = None
+            max_stream_bytes = 200 * 1024 * 1024  # 200 MB maximum audio stream size cap
+            chunk_size = 65536
+            url_refreshed = False
+
+            for attempt in range(4):
                 if not audio_url or not is_safe_stream_url(audio_url):
-                    self.send_error(403, "Audio stream destination disallowed")
+                    if not headers_sent:
+                        self.send_error(403, "Audio stream destination disallowed")
                     return
-                try:
-                    upstream_req = urllib.request.Request(audio_url, headers=req_headers)
-                    with urllib.request.urlopen(upstream_req, timeout=10) as upstream_resp:
-                        status_code = upstream_resp.status
-                        self.send_response(status_code)
-                        for header_name in ['Content-Type', 'Content-Range', 'Content-Length', 'Accept-Ranges']:
-                            val = upstream_resp.headers.get(header_name)
-                            if val:
-                                self.send_header(header_name, val)
-                        self.send_header('Access-Control-Allow-Origin', '*')
-                        self.send_header('Access-Control-Allow-Headers', 'Range, Content-Type')
-                        self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
-                        self.end_headers()
 
-                        max_stream_bytes = 200 * 1024 * 1024  # 200 MB maximum audio stream size cap
-                        streamed_bytes = 0
-                        chunk_size = 65536
+                attempt_headers = dict(req_headers)
+                if headers_sent:
+                    cont_start = initial_start + bytes_sent
+                    attempt_headers["Range"] = f"bytes={cont_start}-{initial_end}"
+
+                try:
+                    upstream_req = urllib.request.Request(audio_url, headers=attempt_headers)
+                    with urllib.request.urlopen(upstream_req, timeout=25) as upstream_resp:
+                        status_code = upstream_resp.status
+                        if not headers_sent:
+                            cl_hdr = upstream_resp.headers.get('Content-Length')
+                            total_len = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else None
+
+                            # If client asked for a specific byte range (start > 0 or explicit end)
+                            # and upstream ignored Range and returned 200 OK, slice & synthesize 206
+                            if has_range_request and status_code == 200 and (initial_start > 0 or initial_end != ''):
+                                if total_len is not None and initial_start >= total_len:
+                                    self.send_response(416)
+                                    self.send_header('Content-Range', f'bytes */{total_len}')
+                                    self.send_header('Accept-Ranges', 'bytes')
+                                    self.send_header('Access-Control-Allow-Origin', '*')
+                                    self.end_headers()
+                                    return
+
+                                end_byte = None
+                                if initial_end != '':
+                                    end_byte = int(initial_end)
+                                    if total_len is not None:
+                                        end_byte = min(end_byte, total_len - 1)
+                                elif total_len is not None:
+                                    end_byte = total_len - 1
+
+                                if end_byte is not None and end_byte < initial_start:
+                                    self.send_response(416)
+                                    if total_len is not None:
+                                        self.send_header('Content-Range', f'bytes */{total_len}')
+                                    self.send_header('Accept-Ranges', 'bytes')
+                                    self.send_header('Access-Control-Allow-Origin', '*')
+                                    self.end_headers()
+                                    return
+
+                                to_skip = initial_start
+                                skipped_eof = False
+                                skip_dropped = False
+                                while to_skip > 0:
+                                    try:
+                                        skipped = upstream_resp.read(min(chunk_size, to_skip))
+                                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, OSError):
+                                        skipped = b''
+                                        skip_dropped = True
+                                    if not skipped:
+                                        skipped_eof = True
+                                        break
+                                    to_skip -= len(skipped)
+                                if skipped_eof and to_skip > 0:
+                                    if skip_dropped or (total_len is not None and initial_start < total_len):
+                                        if attempt < 3:
+                                            print(f"[Stream Proxy] Upstream dropped during initial seek skip ({initial_start - to_skip}/{initial_start}) for {video_id}, retrying...")
+                                            continue
+                                        break
+                                    self.send_response(416)
+                                    if total_len is not None:
+                                        self.send_header('Content-Range', f'bytes */{total_len}')
+                                    self.send_header('Accept-Ranges', 'bytes')
+                                    self.send_header('Access-Control-Allow-Origin', '*')
+                                    self.end_headers()
+                                    return
+
+                                self.send_response(206)
+                                ct = upstream_resp.headers.get('Content-Type')
+                                if ct:
+                                    self.send_header('Content-Type', ct)
+                                if end_byte is not None:
+                                    part_len = end_byte - initial_start + 1
+                                    total_str = str(total_len) if total_len is not None else '*'
+                                    self.send_header('Content-Range', f'bytes {initial_start}-{end_byte}/{total_str}')
+                                    self.send_header('Content-Length', str(part_len))
+                                    expected_total = part_len
+                                else:
+                                    self.send_header('Content-Range', f'bytes {initial_start}-/*')
+                                self.send_header('Accept-Ranges', 'bytes')
+                                self.send_header('Access-Control-Allow-Origin', '*')
+                                self.send_header('Access-Control-Allow-Headers', 'Range, Content-Type')
+                                self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
+                                self.end_headers()
+                                headers_sent = True
+                            else:
+                                self.send_response(status_code)
+                                for header_name in ['Content-Type', 'Content-Range', 'Content-Length', 'Accept-Ranges']:
+                                    val = upstream_resp.headers.get(header_name)
+                                    if val:
+                                        self.send_header(header_name, val)
+                                if not upstream_resp.headers.get('Accept-Ranges'):
+                                    self.send_header('Accept-Ranges', 'bytes')
+                                self.send_header('Access-Control-Allow-Origin', '*')
+                                self.send_header('Access-Control-Allow-Headers', 'Range, Content-Type')
+                                self.send_header('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges')
+                                self.end_headers()
+                                headers_sent = True
+
+                                if total_len is not None:
+                                    expected_total = total_len
+                                elif has_range_request and initial_end != '':
+                                    expected_total = max(0, int(initial_end) - initial_start + 1)
+                        else:
+                            # Continuation request after partial delivery: if upstream ignored Range and returned 200,
+                            # skip already-sent bytes so audio never repeats/corrupts
+                            if status_code == 200:
+                                to_skip = initial_start + bytes_sent
+                                skip_dropped = False
+                                while to_skip > 0:
+                                    try:
+                                        skipped = upstream_resp.read(min(chunk_size, to_skip))
+                                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, OSError):
+                                        skipped = b''
+                                        skip_dropped = True
+                                    if not skipped:
+                                        break
+                                    to_skip -= len(skipped)
+                                if to_skip > 0:
+                                    if attempt < 3 and (skip_dropped or expected_total is None or bytes_sent < expected_total):
+                                        print(f"[Stream Proxy] Upstream dropped during continuation skip for {video_id}, retrying...")
+                                        continue
+                                    return
+
+                        upstream_dropped = False
                         while True:
+                            read_len = chunk_size
+                            if expected_total is not None:
+                                remaining = expected_total - bytes_sent
+                                if remaining <= 0:
+                                    return
+                                read_len = min(chunk_size, remaining)
                             try:
-                                chunk = upstream_resp.read(chunk_size)
-                                if not chunk:
-                                    break
-                                streamed_bytes += len(chunk)
-                                if streamed_bytes > max_stream_bytes:
-                                    print(f"[Stream Proxy] Stream size cap reached ({streamed_bytes} bytes), terminating.")
-                                    break
+                                chunk = upstream_resp.read(read_len)
+                            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, OSError):
+                                upstream_dropped = True
+                                break
+                            if not chunk:
+                                break
+                            if bytes_sent + len(chunk) > max_stream_bytes:
+                                print(f"[Stream Proxy] Stream size cap reached ({bytes_sent} bytes), terminating.")
+                                return
+                            try:
                                 self.wfile.write(chunk)
+                                bytes_sent += len(chunk)
                             except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
                                 # Client closed connection or sought elsewhere
                                 return
+
+                    # If upstream closed early or reset mid-stream, seamlessly resume remaining bytes via Range
+                    if attempt < 3 and (upstream_dropped or (expected_total is not None and bytes_sent < expected_total)):
+                        print(f"[Stream Proxy] Upstream ended early ({bytes_sent}/{expected_total or '?'} bytes) for {video_id}, resuming range...")
+                        continue
                     return
+
                 except urllib.error.HTTPError as he:
-                    if he.code in (403, 404, 410) and attempt == 0:
+                    if he.code == 416 and not headers_sent:
+                        self.send_response(416)
+                        cr = he.headers.get('Content-Range') if he.headers else None
+                        if cr:
+                            self.send_header('Content-Range', cr)
+                        self.send_header('Accept-Ranges', 'bytes')
+                        self.send_header('Access-Control-Allow-Origin', '*')
+                        self.end_headers()
+                        return
+                    if he.code in (403, 404, 410) and not url_refreshed:
                         print(f"[Stream Proxy] Upstream returned {he.code} for {video_id}, re-resolving fresh stream URL...")
+                        url_refreshed = True
                         YOUTUBE_AUDIO_CACHE.pop(video_id, None)
                         audio_url, upstream_headers = get_youtube_audio_url(video_id, force_refresh=True, return_headers=True)
                         if upstream_headers:
@@ -4405,18 +4711,24 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     print(f"[Stream Proxy HTTPError] {he.code}: {he}")
                     break
                 except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-                    # Client closed connection during request initialization
                     return
                 except Exception as e:
                     print(f"[Stream Proxy Error] {e}")
-                    if attempt == 0:
-                        YOUTUBE_AUDIO_CACHE.pop(video_id, None)
-                        audio_url = get_youtube_audio_url(video_id, force_refresh=True)
+                    if attempt < 3:
+                        if not url_refreshed and not headers_sent:
+                            url_refreshed = True
+                            YOUTUBE_AUDIO_CACHE.pop(video_id, None)
+                            audio_url, upstream_headers = get_youtube_audio_url(video_id, force_refresh=True, return_headers=True)
+                            if upstream_headers:
+                                req_headers.update(upstream_headers)
+                        elif headers_sent:
+                            # Mid-stream timeout or socket drop: continue via byte-range
+                            continue
                         if audio_url:
                             continue
                     break
 
-            if not self.wfile.closed:
+            if not headers_sent and not self.wfile.closed:
                 try:
                     self.send_error(502, "Proxy stream error")
                 except Exception:

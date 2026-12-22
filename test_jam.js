@@ -932,8 +932,314 @@ async function runAllTests() {
     console.log(' -> PASSED: Complete teardown and resource cleanup verified.');
   }
 
+  // ----------------------------------------------------------------------------
+  // TEST 14: SINGLE PLAYTRACK ON CONNECT + NO HEARTBEAT RE-APPLY + NO CLOCK SKEW HIJACK
+  // ----------------------------------------------------------------------------
+  {
+    console.log('[Test 14] Testing Connect single-play, heartbeat isolation, and clock-skew resilience...');
+    const sharedDb = new MockFirestore();
+    const host = createSandbox('host_conn', sharedDb);
+    const guest = createSandbox('guest_conn', sharedDb);
+
+    // Simulate 120-second clock skew on guest vs server
+    sharedDb.serverTime = 1700000120000;
+    host.sandbox.Date.now = () => 1700000120000;
+    guest.sandbox.Date.now = () => 1700000000000; // 120s behind!
+
+    const jamH = host.sandbox.window.AetherJam;
+    const jamG = guest.sandbox.window.AetherJam;
+
+    host.sandbox.state.isPlaying = true;
+    host.sandbox.state.playbackPosition = 35;
+    await jamH.createJam();
+    const code = jamH.jamCode;
+
+    let guestPlayCalls = 0;
+    guest.sandbox.window.AetherPlayer.playTrack = (song, idx, start) => {
+      guestPlayCalls++;
+      guest.sandbox.state.currentSong = song;
+      guest.sandbox.state.currentQueueIndex = idx;
+      guest.sandbox.state.isPlaying = true;
+      guest.mockAudio.currentTime = start || 0;
+      guest.mockAudio.paused = false;
+    };
+
+    await jamG.joinJam(code);
+
+    // 1. Must call playTrack EXACTLY ONCE on join (not twice from listener + joinJam!)
+    assert.strictEqual(guestPlayCalls, 1, 'joinJam must invoke playTrack exactly once, not twice');
+
+    // 2. Host must NOT be treated as stale despite 120s client clock skew
+    assert.strictEqual(jamG.participants.some(p => p.id === 'host_conn'), true, 'Host must remain active in participants despite client clock skew');
+    assert.strictEqual(jamG.isHost, false, 'Guest must NOT hijack host role on clock skew');
+
+    // 3. Re-joining with same UID must NOT double-increment memberCount
+    await jamG.joinJam(code);
+    const docAfterRejoin = await sharedDb.collection('jams').doc(code).get();
+    assert.strictEqual(docAfterRejoin.data().memberCount, 2, 'Rejoin with same UID must not inflate memberCount');
+
+    // 4. Member heartbeat update (same playback seq) must NOT trigger applyRemoteUpdate on other clients
+    let guestApplyCalls = 0;
+    const origApply = jamG.applyRemoteUpdate.bind(jamG);
+    jamG.applyRemoteUpdate = (...args) => {
+      guestApplyCalls++;
+      return origApply(...args);
+    };
+    await sharedDb.collection('jams').doc(code).update({
+      'members.host_conn.lastSeen': sharedDb.serverTime + 5000
+    });
+    assert.strictEqual(guestApplyCalls, 0, 'Pure member heartbeat update must NOT trigger applyRemoteUpdate');
+
+    // 5. Slow buffering (>500ms) must NOT leak aether:seek back to room
+    const seqBeforeSeekLeak = (await sharedDb.collection('jams').doc(code).get()).data().playback.seq;
+    guest.sandbox.window.dispatchEvent(new guest.sandbox.CustomEvent('aether:seek', { detail: { position: 99 } }));
+    await new Promise(r => setTimeout(r, 150));
+    const seqAfterSeekLeak = (await sharedDb.collection('jams').doc(code).get()).data().playback.seq;
+    assert.strictEqual(seqAfterSeekLeak, seqBeforeSeekLeak, 'Outbound seek must be suppressed while remote load is in flight');
+
+    jamH.cleanup();
+    jamG.cleanup();
+    console.log(' -> PASSED: Single playTrack on connect, heartbeat isolation, and clock-skew resilience verified.');
+  }
+
+  // ----------------------------------------------------------------------------
+  // TEST 15: DJ TRANSITIONS LOCKED OFF DURING JAM & RESTORED ON LEAVE
+  // ----------------------------------------------------------------------------
+  {
+    console.log('[Test 15] Testing DJ transitions disabled during Jam and restored on leave...');
+    const sharedDb = new MockFirestore();
+    const host = createSandbox('host_dj', sharedDb);
+    const guest = createSandbox('guest_dj', sharedDb);
+
+    host.sandbox.state.djTransitionEnabled = true;
+    guest.sandbox.state.djTransitionEnabled = true;
+
+    let guestUiActiveDuringRestore = null;
+    guest.sandbox.AetherDjStudio = {
+      closeModal: () => {},
+      updateToggleUI: () => { guestUiActiveDuringRestore = guest.sandbox.window.AetherJam.isActive; }
+    };
+    let hostUiActiveDuringRestore = null;
+    host.sandbox.AetherDjStudio = {
+      closeModal: () => {},
+      updateToggleUI: () => { hostUiActiveDuringRestore = host.sandbox.window.AetherJam.isActive; }
+    };
+
+    const jamH = host.sandbox.window.AetherJam;
+    const jamG = guest.sandbox.window.AetherJam;
+
+    await jamH.createJam();
+    assert.strictEqual(host.sandbox.state.djTransitionEnabled, false, 'Host DJ transitions must be disabled during Jam');
+
+    await jamG.joinJam(jamH.jamCode);
+    assert.strictEqual(guest.sandbox.state.djTransitionEnabled, false, 'Guest DJ transitions must be disabled during Jam');
+
+    await jamG.leaveJam(false);
+    assert.strictEqual(guest.sandbox.state.djTransitionEnabled, true, 'Guest DJ transitions must restore after leaving Jam');
+    assert.strictEqual(guestUiActiveDuringRestore, false, 'Guest DJ UI update must see isActive===false when restoring');
+
+    await jamH.leaveJam(true);
+    assert.strictEqual(host.sandbox.state.djTransitionEnabled, true, 'Host DJ transitions must restore after ending Jam');
+    assert.strictEqual(hostUiActiveDuringRestore, false, 'Host DJ UI update must see isActive===false when restoring');
+
+    console.log(' -> PASSED: DJ transitions disabled during Jam and cleanly restored on leave.');
+  }
+
+  // ----------------------------------------------------------------------------
+  // TEST 16: PAUSED JAM JOIN & RESUME AT EXPECTED POSITION + ENDED ROOM CLEANUP
+  // ----------------------------------------------------------------------------
+  {
+    console.log('[Test 16] Testing paused Jam join -> resume position & clean room end...');
+    const sharedDb = new MockFirestore();
+    const host = createSandbox('host_pause', sharedDb);
+    const guest = createSandbox('guest_pause', sharedDb);
+
+    host.sandbox.state.currentSong = { id: 'trk_paused_1', title: 'Paused Song', artist: 'Artist', duration: '4:00', platform: 'youtube' };
+    host.sandbox.state.isPlaying = false;
+    host.sandbox.state.playbackPosition = 90;
+
+    const jamH = host.sandbox.window.AetherJam;
+    const jamG = guest.sandbox.window.AetherJam;
+
+    await jamH.createJam();
+    const code = jamH.jamCode;
+
+    // Guest joins while paused -> no audio src loaded yet
+    guest.mockAudio.src = '';
+    let guestResumedStartTime = null;
+    guest.sandbox.window.AetherPlayer.playTrack = (song, idx, startTime) => {
+      guestResumedStartTime = startTime;
+      guest.sandbox.state.currentSong = song;
+      guest.sandbox.state.isPlaying = true;
+      guest.mockAudio.src = '/api/stream/proxy?id=' + song.id;
+      guest.mockAudio.paused = false;
+      guest.mockAudio.currentTime = startTime || 0;
+    };
+
+    await jamG.joinJam(code);
+    assert.strictEqual(guest.sandbox.state.isPlaying, false, 'Guest must remain paused after joining paused Jam');
+
+    // Host resumes playback from 90s
+    await jamH.broadcastPlay(host.sandbox.state.currentSong, 90);
+    assert(guestResumedStartTime !== null && Math.abs(guestResumedStartTime - 90) < 1.5, 'Guest resuming from paused Jam must start at ~90s, not 0s');
+
+    // Host ends Jam -> guest cleans up without leaving isActive true
+    await jamH.leaveJam(true);
+    assert.strictEqual(jamG.isActive, false, 'Guest must cleanly deactivate when host ends Jam');
+
+    console.log(' -> PASSED: Paused Jam join/resume position and ended-room cleanup verified.');
+  }
+
+  // ----------------------------------------------------------------------------
+  // TEST 17: CALLING createJam() WHILE ALREADY ACTIVE (REGRESSION FOR TDZ ReferenceError)
+  // ----------------------------------------------------------------------------
+  {
+    console.log('[Test 17] Testing createJam() while already in an active Jam...');
+    const sharedDb = new MockFirestore();
+    const userA = createSandbox('user_recreate_a', sharedDb);
+    const userB = createSandbox('user_recreate_b', sharedDb);
+
+    const jamA = userA.sandbox.window.AetherJam;
+    const jamB = userB.sandbox.window.AetherJam;
+
+    // 1. Host creates first Jam, guest joins
+    await jamA.createJam();
+    const firstCode = jamA.jamCode;
+    assert.ok(firstCode && firstCode.length >= 8, 'First Jam room should be created');
+    await jamB.joinJam(firstCode);
+
+    // 2. Host calls createJam() again while active -> must cleanly leave first room & create a new one without ReferenceError
+    await jamA.createJam();
+    const secondCode = jamA.jamCode;
+    assert.ok(secondCode && secondCode.length >= 8, 'Second Jam room should be created');
+    assert.notStrictEqual(secondCode, firstCode, 'Second Jam room should have a fresh room code');
+    assert.strictEqual(jamA.isActive, true, 'User A must remain active in the new Jam');
+    assert.strictEqual(jamA.isHost, true, 'User A must be host of the new Jam');
+
+    // First room should have handed over host to userB
+    const firstRoomDoc = await sharedDb.collection('jams').doc(firstCode).get();
+    assert.strictEqual(firstRoomDoc.exists, true, 'First room should still exist with remaining guest');
+    assert.strictEqual(firstRoomDoc.data().hostId, 'user_recreate_b', 'Remaining guest should become host of first room');
+
+    // 3. Guest also calls createJam() while active in first room -> leaves first room (deleting it since empty) & creates new room
+    await jamB.createJam();
+    const thirdCode = jamB.jamCode;
+    assert.ok(thirdCode && thirdCode.length >= 8, 'Guest calling createJam() while active must create new room');
+    assert.notStrictEqual(thirdCode, firstCode, 'New room code must differ from left room');
+    assert.strictEqual(jamB.isActive, true, 'User B must be active in new Jam');
+    assert.strictEqual(jamB.isHost, true, 'User B must be host of new Jam');
+    const firstRoomAfterAllLeft = await sharedDb.collection('jams').doc(firstCode).get();
+    assert.strictEqual(firstRoomAfterAllLeft.exists, false, 'Empty first room should be deleted after last member leaves');
+
+    // 4. Edge case: isActive=true with missing jamCode should still recover cleanly without throwing
+    jamA.isActive = true;
+    jamA.jamCode = null;
+    await jamA.createJam();
+    assert.strictEqual(jamA.isActive, true, 'createJam() with isActive=true and null jamCode should recover cleanly');
+    assert.ok(jamA.jamCode && jamA.jamCode.length >= 8, 'Recovered createJam() should produce a valid jamCode');
+
+    // 5. Edge case: joinJam() with isActive=true and null jamCode cleans up stale state before joining
+    const targetCode = jamA.jamCode;
+    jamB.isActive = true;
+    jamB.jamCode = null;
+    await jamB.joinJam(targetCode);
+    assert.strictEqual(jamB.isActive, true, 'joinJam() with isActive=true and null jamCode should join cleanly');
+    assert.strictEqual(jamB.jamCode, targetCode, 'joinJam() should attach to target room code');
+
+    jamA.cleanup();
+    jamB.cleanup();
+    console.log(' -> PASSED: Calling createJam() while already active cleanly leaves previous Jam and creates new room.');
+  }
+
+  // ----------------------------------------------------------------------------
+  // TEST 18: HOST MUST NOT SELF-SEEK & UNRESOLVED ANCHOR MUST NOT LOOP GUEST
+  // ----------------------------------------------------------------------------
+  {
+    console.log('[Test 18] Testing Host no-self-seek, unresolved anchorTime guard, and YT IFrame getLocalCurrentTime...');
+    const { sandbox, mockAudio } = createSandbox('host_no_loop');
+    const jam = sandbox.window.AetherJam || sandbox.AetherJam;
+
+    // 1. Host must NEVER self-seek or nudge playbackRate in checkDrift()
+    jam.isActive = true;
+    jam.isHost = true;
+    jam.currentPlayback = {
+      status: 'playing',
+      positionMs: 0,
+      anchorTime: null
+    };
+    mockAudio.currentTime = 12.0;
+    mockAudio.readyState = 4;
+    let hostSeekCalled = false;
+    sandbox.window.AetherPlayer.seek = () => { hostSeekCalled = true; };
+
+    const hostDriftRes = jam.checkDrift();
+    assert.strictEqual(hostDriftRes.action, 'none', 'Host checkDrift() must return action="none" and never self-seek');
+    assert.strictEqual(hostSeekCalled, false, 'Host must NEVER call seek on itself during checkDrift()');
+
+    // 2. Guest with unresolved anchorTime (null) must pause drift check instead of looping back to positionMs
+    jam.isHost = false;
+    jam.currentPlayback = {
+      status: 'playing',
+      positionMs: 0,
+      anchorTime: null
+    };
+    mockAudio.currentTime = 12.0;
+    let guestSeekCalled = false;
+    sandbox.window.AetherPlayer.seek = () => { guestSeekCalled = true; };
+
+    const guestNullAnchorRes = jam.checkDrift();
+    assert.strictEqual(guestNullAnchorRes.action, 'paused', 'Guest must pause drift check when anchorTime is unresolved');
+    assert.strictEqual(guestSeekCalled, false, 'Guest must NOT hard-seek back to 0:00 when anchorTime is null');
+
+    // 3. applyRemoteUpdate with unresolved anchorTime must NOT hard-seek playing client back to positionMs
+    sandbox.state.currentSong = { id: 'track_1', title: 'Song 1', artist: 'Artist 1', duration: '3:00' };
+    sandbox.state.isPlaying = true;
+    jam.applyRemoteUpdate({
+      playback: {
+        trackRef: { id: 'track_1', title: 'Song 1', artist: 'Artist 1', duration: '3:00' },
+        status: 'playing',
+        positionMs: 0,
+        anchorTime: null,
+        seq: 2,
+        updatedBy: 'other_user'
+      }
+    }, false);
+    assert.strictEqual(guestSeekCalled, false, 'applyRemoteUpdate must NOT seek back to 0 when anchorTime is null');
+
+    // 4. getLocalCurrentTime() must read ytPlayer when currentPlaybackType === 'youtube' even if audio.src is empty
+    mockAudio.src = '';
+    mockAudio.currentTime = 0;
+    sandbox.state.currentPlaybackType = 'youtube';
+    sandbox.ytPlayer = { getCurrentTime: () => 42.5 };
+    assert.strictEqual(jam.getLocalCurrentTime(), 42.5, 'getLocalCurrentTime must read ytPlayer when currentPlaybackType is youtube');
+
+    // Non-finite ytPlayer.getCurrentTime() falls back cleanly without NaN
+    sandbox.ytPlayer = { getCurrentTime: () => undefined, getPlayerState: () => 3 };
+    sandbox.state.playbackPosition = 19.0;
+    assert.strictEqual(jam.getLocalCurrentTime(), 19.0, 'getLocalCurrentTime must fall back to state.playbackPosition when ytPlayer returns undefined');
+
+    // 5. Guest checkDrift() must pause when ytPlayer is buffering or stream recovery is active
+    jam.isHost = false;
+    jam.currentPlayback = {
+      status: 'playing',
+      positionMs: 0,
+      anchorTime: Date.now() - 25000
+    };
+    const ytBufRes = jam.checkDrift();
+    assert.strictEqual(ytBufRes.action, 'paused', 'checkDrift must pause while YouTube IFrame is buffering');
+
+    sandbox.state.currentPlaybackType = 'audio';
+    sandbox.state._isRecoveringStream = true;
+    const recRes = jam.checkDrift();
+    assert.strictEqual(recRes.action, 'paused', 'checkDrift must pause while local stream recovery is in progress');
+    sandbox.state._isRecoveringStream = false;
+
+    jam.cleanup();
+    console.log(' -> PASSED: Host no-self-seek, unresolved anchorTime guard, and YT IFrame time tracking verified.');
+  }
+
   console.log('\n============================================================');
-  console.log('ALL 13 AETHER JAM VERIFICATION TESTS PASSED SUCCESSFULLY!');
+  console.log('ALL 18 AETHER JAM VERIFICATION TESTS PASSED SUCCESSFULLY!');
   console.log('============================================================\n');
 
   process.exit(0);

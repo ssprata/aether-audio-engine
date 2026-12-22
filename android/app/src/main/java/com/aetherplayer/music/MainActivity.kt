@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         instance = this
+        volumeControlStream = AudioManager.STREAM_MUSIC
         
         // Request runtime permissions cleanly together on startup
         val permissionsToRequest = mutableListOf<String>()

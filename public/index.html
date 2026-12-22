@@ -1775,6 +1775,23 @@
         </button>
       </div>
 
+      <!-- Mobile Volume Control -->
+      <div class="mobile-np-volume-row" id="mobileNpVolumeRow">
+        <button class="icon-btn" id="mobileNpBtnMute" title="Mute/Unmute">
+          <svg id="mobileNpVolOnIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+          </svg>
+          <svg id="mobileNpVolOffIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display: none;">
+            <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+        </button>
+        <input type="range" class="volume-slider mobile-np-volume-slider" id="mobileNpVolume" min="0" max="100" value="100">
+        <span class="mobile-np-volume-val" id="mobileNpVolumeVal">100%</span>
+      </div>
+
       <!-- Spotify-Style Embedded Lyrics Card -->
       <div class="mobile-np-lyrics-card" id="mobileNpLyricsCard">
         <div class="mobile-np-lyrics-header">

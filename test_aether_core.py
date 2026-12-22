@@ -458,5 +458,240 @@ class TestAetherCore(unittest.TestCase):
             val, ts = server.PENDING_PKCE_VERIFIERS.pop(state_key, (None, 0))
         self.assertEqual(val, test_verifier)
 
+    def test_spotify_url_variants_and_public_playlist_without_premium(self):
+        # Internationalized URLs and spotify: URIs must match cleanly
+        m_intl = server.SPOTIFY_PLAYLIST_RE.search("https://open.spotify.com/intl-pt/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc")
+        self.assertIsNotNone(m_intl)
+        self.assertEqual(m_intl.group(1), "37i9dQZF1DXcBWIGoYBM5M")
+
+        m_uri = server.SPOTIFY_TRACK_RE.search("spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+        self.assertIsNotNone(m_uri)
+        self.assertEqual(m_uri.group(1), "4cOdK2wGLETKBW3PvgPWqT")
+
+        m_alb = server.SPOTIFY_ALBUM_RE.search("https://open.spotify.com/intl-es/album/4yP0hdKOZPNshxUOjY0cZj")
+        self.assertIsNotNone(m_alb)
+        self.assertEqual(m_alb.group(1), "4yP0hdKOZPNshxUOjY0cZj")
+
+        self.assertTrue(server.is_safe_redirect_url("https://spotify.link/abc123"))
+
+        # Public Spotify playlist must still resolve via embed fallback even if API returns 403/no Premium
+        res = server.resolve_spotify_playlist("37i9dQZF1DXcBWIGoYBM5M", limit=5)
+        self.assertIsInstance(res, dict)
+        self.assertGreater(len(res.get("tracks", [])), 0, "Public Spotify playlist must import via embed fallback without Premium")
+
+    def test_spotify_embed_track_album_and_search_fallback(self):
+        # Track embed must extract artist from artists[] and artwork from visualIdentity.image
+        trk = server.resolve_spotify_track("0VjIjW4GlUZAMYd2vXMi3b")
+        self.assertIsInstance(trk, dict)
+        self.assertEqual(trk.get("title"), "Blinding Lights")
+        self.assertIn("Weeknd", trk.get("artist", ""))
+        self.assertTrue(trk.get("thumbnail", "").startswith("http"))
+
+        # Album embed must extract artwork from visualIdentity.image
+        alb = server.scrape_spotify_embed_album("4yP0hdKOZPNshxUOjY0cZj", limit=5)
+        self.assertIsInstance(alb, dict)
+        self.assertTrue(alb.get("thumbnail", "").startswith("http"))
+        self.assertGreater(len(alb.get("tracks", [])), 0)
+
+        # Spotify search fallback must rank The Weeknd's Blinding Lights and never set isFallback=True on itunes_ IDs
+        results = server.search_spotify("Blinding Lights", limit=8)
+        self.assertGreater(len(results), 0)
+        self.assertTrue(any("Weeknd" in r.get("artist", "") for r in results))
+        for r in results:
+            if str(r.get("id", "")).startswith("itunes_"):
+                self.assertFalse(r.get("isFallback"), "iTunes fallback items must not set isFallback=True since ID is not a YouTube videoId")
+
+    def test_stream_proxy_resumes_on_upstream_drop(self):
+        import io
+        import http.server
+        import socketserver
+        import threading
+        import urllib.request
+
+        payload = bytes((i % 251) for i in range(120000))
+        drop_state = {"calls": 0}
+
+        class FlakyUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                drop_state["calls"] += 1
+                rng = self.headers.get("Range")
+                start = 0
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=")[1].split("-")[0])
+                if start == 0:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    # Send partial chunk then drop connection abruptly
+                    self.wfile.write(payload[:40000])
+                    self.wfile.flush()
+                    return
+                else:
+                    end = len(payload) - 1
+                    self.send_response(206)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Content-Length", str(len(payload) - start))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.end_headers()
+                    self.wfile.write(payload[start:])
+
+        class ReusableTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+
+        upstream = ReusableTCP(("127.0.0.1", 0), FlakyUpstreamHandler)
+        port = upstream.server_address[1]
+        t = threading.Thread(target=upstream.serve_forever, daemon=True)
+        t.start()
+
+        orig_get_url = server.get_youtube_audio_url
+        orig_safe_url = server.is_safe_stream_url
+        try:
+            server.get_youtube_audio_url = lambda vid, force_refresh=False, return_headers=False: (f"http://127.0.0.1:{port}/audio", {}) if return_headers else f"http://127.0.0.1:{port}/audio"
+            server.is_safe_stream_url = lambda url: True
+
+            proxy_srv = ReusableTCP(("127.0.0.1", 0), server.AetherPlayerHandler)
+            pport = proxy_srv.server_address[1]
+            pt = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+            pt.start()
+
+            req = urllib.request.Request(f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                received = resp.read()
+            self.assertEqual(len(received), len(payload))
+            self.assertEqual(received, payload)
+            self.assertGreaterEqual(drop_state["calls"], 2)
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+        finally:
+            server.get_youtube_audio_url = orig_get_url
+            server.is_safe_stream_url = orig_safe_url
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_stream_proxy_range_handling_when_upstream_ignores_range(self):
+        import http.server
+        import socketserver
+        import threading
+        import urllib.request
+        import urllib.error
+
+        payload = bytes((i % 239) for i in range(50000))
+
+        upstream_calls = {"get": 0}
+
+        class NonRangeUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/webm")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+            def do_GET(self):
+                upstream_calls["get"] += 1
+                # Simulates an upstream CDN that ignores Range and returns 200 OK without Accept-Ranges
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mp4")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.path.endswith("drop_skip") and upstream_calls["get"] == 1:
+                    # Drop after 5000 bytes during initial skip of a valid Range=25000- request
+                    self.wfile.write(payload[:5000])
+                    return
+                self.wfile.write(payload)
+
+        class ReusableTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+
+        upstream = ReusableTCP(("127.0.0.1", 0), NonRangeUpstreamHandler)
+        port = upstream.server_address[1]
+        t = threading.Thread(target=upstream.serve_forever, daemon=True)
+        t.start()
+
+        orig_get_url = server.get_youtube_audio_url
+        orig_safe_url = server.is_safe_stream_url
+        try:
+            server.get_youtube_audio_url = lambda vid, force_refresh=False, return_headers=False: (f"http://127.0.0.1:{port}/audio", {}) if return_headers else f"http://127.0.0.1:{port}/audio"
+            server.is_safe_stream_url = lambda url: True
+
+            proxy_srv = ReusableTCP(("127.0.0.1", 0), server.AetherPlayerHandler)
+            pport = proxy_srv.server_address[1]
+            pt = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+            pt.start()
+
+            # 1. Explicit Range slice (1000-1999) when upstream ignores Range -> must synthesize 206 Partial Content
+            req1 = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ",
+                headers={"Range": "bytes=1000-1999"}
+            )
+            with urllib.request.urlopen(req1, timeout=10) as resp1:
+                self.assertEqual(resp1.status, 206)
+                self.assertEqual(resp1.headers.get("Accept-Ranges"), "bytes")
+                self.assertEqual(resp1.headers.get("Content-Range"), "bytes 1000-1999/50000")
+                self.assertEqual(resp1.headers.get("Content-Length"), "1000")
+                self.assertEqual(resp1.read(), payload[1000:2000])
+
+            # 2. Open-ended Range seek (40000-) -> must return 206 with exact suffix bytes
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ",
+                headers={"Range": "bytes=40000-"}
+            )
+            with urllib.request.urlopen(req2, timeout=10) as resp2:
+                self.assertEqual(resp2.status, 206)
+                self.assertEqual(resp2.headers.get("Content-Range"), "bytes 40000-49999/50000")
+                self.assertEqual(resp2.read(), payload[40000:])
+
+            # 3. Initial request without Range -> must still advertise Accept-Ranges: bytes
+            req3 = urllib.request.Request(f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ")
+            with urllib.request.urlopen(req3, timeout=10) as resp3:
+                self.assertEqual(resp3.status, 200)
+                self.assertEqual(resp3.headers.get("Accept-Ranges"), "bytes")
+                self.assertEqual(resp3.read(), payload)
+
+            # 4. Out-of-bounds Range -> must return 416 Range Not Satisfiable
+            req4 = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ",
+                headers={"Range": "bytes=999999-"}
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req4, timeout=10)
+            self.assertEqual(ctx.exception.code, 416)
+
+            # 5. HEAD request must expose upstream Content-Type, Content-Length, and Accept-Ranges
+            head_req = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ",
+                method="HEAD"
+            )
+            with urllib.request.urlopen(head_req, timeout=10) as head_resp:
+                self.assertEqual(head_resp.status, 200)
+                self.assertEqual(head_resp.headers.get("Accept-Ranges"), "bytes")
+                self.assertEqual(head_resp.headers.get("Content-Type"), "audio/webm")
+                self.assertEqual(head_resp.headers.get("Content-Length"), str(len(payload)))
+
+            # 6. Transient upstream drop during initial skip on valid Range must retry (not emit false 416)
+            upstream_calls["get"] = 0
+            server.get_youtube_audio_url = lambda vid, force_refresh=False, return_headers=False: (f"http://127.0.0.1:{port}/drop_skip", {}) if return_headers else f"http://127.0.0.1:{port}/drop_skip"
+            req5 = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/api/stream/proxy?id=dQw4w9WgXcQ",
+                headers={"Range": "bytes=25000-"}
+            )
+            with urllib.request.urlopen(req5, timeout=10) as resp5:
+                self.assertEqual(resp5.status, 206)
+                self.assertEqual(resp5.headers.get("Content-Range"), "bytes 25000-49999/50000")
+                self.assertEqual(resp5.read(), payload[25000:])
+            self.assertEqual(upstream_calls["get"], 2)
+
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+        finally:
+            server.get_youtube_audio_url = orig_get_url
+            server.is_safe_stream_url = orig_safe_url
+            upstream.shutdown()
+            upstream.server_close()
+
 if __name__ == '__main__':
     unittest.main()

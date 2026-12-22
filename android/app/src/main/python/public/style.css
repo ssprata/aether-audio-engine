@@ -4260,7 +4260,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   .mobile-now-playing-modal .play-btn,
   .mobile-now-playing-modal .mobile-np-cover-wrapper,
   .mobile-now-playing-modal .mobile-np-lyrics-card,
-  .mobile-now-playing-modal .timeline-slider {
+  .mobile-now-playing-modal .timeline-slider,
+  .mobile-now-playing-modal .mobile-np-volume-slider {
     pointer-events: auto !important;
     position: relative !important;
     z-index: 10 !important;
@@ -4470,6 +4471,45 @@ input[type="range"]::-webkit-slider-thumb:hover {
   .mobile-np-play-btn svg {
     width: 28px !important;
     height: 28px !important;
+  }
+
+  .mobile-np-volume-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+  }
+
+  .mobile-np-volume-row .icon-btn {
+    width: 32px !important;
+    height: 32px !important;
+    flex-shrink: 0;
+    color: rgba(255, 255, 255, 0.85);
+  }
+
+  .mobile-np-volume-row .icon-btn svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .mobile-np-volume-slider {
+    flex: 1;
+    height: 5px;
+    border-radius: 3px;
+    background: linear-gradient(to right, var(--accent-color) 0%, var(--accent-color) var(--progress, 100%), rgba(255, 255, 255, 0.12) var(--progress, 100%), rgba(255, 255, 255, 0.12) 100%);
+    accent-color: var(--accent-color);
+  }
+
+  .mobile-np-volume-val {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.7);
+    min-width: 36px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   /* Spotify-Style Lyrics Card */
