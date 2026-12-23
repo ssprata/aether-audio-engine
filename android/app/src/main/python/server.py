@@ -858,7 +858,9 @@ def get_listenbrainz_recommendations(artist, title='', limit=10):
     if not artist and not title:
         return []
 
-    cache_key = f"listenbrainz:{(artist or '').lower()}::{(title or '').lower()}"
+    config = read_config()
+    lb_user = (config.get('listenbrainzUsername') or '').strip()
+    cache_key = f"listenbrainz:{lb_user.lower()}" if lb_user else "listenbrainz:__sitewide__"
     now = time.time()
     if cache_key in _RECOMMENDATION_SOURCE_CACHE:
         val, exp = _RECOMMENDATION_SOURCE_CACHE[cache_key]
@@ -867,12 +869,10 @@ def get_listenbrainz_recommendations(artist, title='', limit=10):
 
     results = []
     try:
-        config = read_config()
-        lb_user = (config.get('listenbrainzUsername') or '').strip()
         if lb_user:
             url = f"https://api.listenbrainz.org/1/user/{urllib.parse.quote(lb_user)}/listens?count={limit}"
             req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
-            with urllib.request.urlopen(req, timeout=5) as res:
+            with urllib.request.urlopen(req, timeout=2.5) as res:
                 data = json.loads(res.read().decode('utf-8'))
             for item in data.get('payload', {}).get('listens', [])[:limit]:
                 meta = item.get('track_metadata', {})
@@ -885,7 +885,7 @@ def get_listenbrainz_recommendations(artist, title='', limit=10):
         if not results:
             url = "https://api.listenbrainz.org/1/stats/sitewide/recordings"
             req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
-            with urllib.request.urlopen(req, timeout=5) as res:
+            with urllib.request.urlopen(req, timeout=2.5) as res:
                 data = json.loads(res.read().decode('utf-8'))
             for item in data.get('payload', {}).get('recordings', [])[:limit]:
                 t_name = item.get('track_name')
@@ -1828,12 +1828,7 @@ def get_youtube_audio_url(video_id, force_refresh=False, return_headers=False):
                 'no_warnings': True,
                 'skip_download': True,
                 'noplaylist': True,
-                'extract_flat': False,
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': ['android', 'ios', 'web']
-                    }
-                }
+                'extract_flat': False
             }
             cfile = get_cookies_filepath()
             if os.path.exists(cfile) and os.path.getsize(cfile) > 0:
@@ -2306,12 +2301,7 @@ def download_track_offline(song_data, is_cache=False):
         'outtmpl': outtmpl,
         'quiet': True,
         'no_warnings': True,
-        'noplaylist': True,
-        'extractor_args': {
-            'youtube': {
-                'player_client': ['android', 'ios', 'web']
-            }
-        }
+        'noplaylist': True
     }
     cfile = get_cookies_filepath()
     if os.path.exists(cfile) and os.path.getsize(cfile) > 0:
@@ -3254,75 +3244,85 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             recommendations = []
             spotify_pool = []
             yt_pool = []
-            lb_pool = get_listenbrainz_recommendations(artist, title=title, limit=10)
-            lfm_pool = get_lastfm_recommendations(title, artist, limit=10)
-            
-            # Try Spotify Recommendations API only if playing platform is Spotify
-            if platform == 'spotify':
-                user_id = self.get_user_id()
-                config = read_config(user_id)
-                client_id = config.get('spotifyClientId')
-                client_secret = config.get('spotifyClientSecret')
-                if client_id and client_secret:
-                    try:
-                        token = get_spotify_user_token(user_id) or get_spotify_access_token(client_id, client_secret)
-                        if token:
-                            seed_id = track_id
-                            # If seed track is not a valid 22-character Spotify ID (e.g. it is a YouTube fallback ID), search Spotify first to get seed id
-                            if not seed_id or not (len(seed_id) == 22 and seed_id.isalnum()):
-                                search_url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(title + ' ' + artist)}&type=track&limit=1"
-                                req = urllib.request.Request(search_url, headers={'Authorization': f'Bearer {token}'})
-                                with urllib.request.urlopen(req, timeout=6) as res:
-                                    search_data = json.loads(res.read().decode('utf-8'))
-                                    tracks = search_data.get('tracks', {}).get('items', [])
-                                    if tracks:
-                                        seed_id = tracks[0].get('id')
-                            
-                            if seed_id and len(seed_id) == 22 and seed_id.isalnum():
-                                recommend_url = f"https://api.spotify.com/v1/recommendations?seed_tracks={seed_id}&limit=20"
-                                req = urllib.request.Request(recommend_url, headers={'Authorization': f'Bearer {token}'})
-                                with urllib.request.urlopen(req, timeout=8) as res:
-                                    recommend_data = json.loads(res.read().decode('utf-8'))
-                                    for track in recommend_data.get('tracks', []):
-                                        t_name = track.get('name', '')
-                                        t_id = track.get('id', '')
-                                        if exclude_ids and t_id in exclude_ids:
-                                            continue
-                                        if is_vibe_polluted(t_name, seed_title=title, seed_artist=artist):
-                                            continue
-                                        artists = [a.get('name') for a in track.get('artists', [])]
-                                        artist_str = ", ".join(artists) if artists else 'Unknown Artist'
-                                        duration_ms = track.get('duration_ms', 0)
-                                        images = track.get('album', {}).get('images', [])
-                                        thumbnail = images[0].get('url') if images else ''
-                                        
-                                        spotify_pool.append({
-                                            'id': t_id,
-                                            'title': t_name,
-                                            'artist': artist_str,
-                                            'duration': format_duration_ms(duration_ms),
-                                            'thumbnail': thumbnail,
-                                            'url': f"https://open.spotify.com/track/{track.get('id')}",
-                                            'platform': 'spotify'
-                                        })
-                    except Exception as e:
-                        print("Spotify recommendations failed:", e)
-                    
-            # YouTube Music Radio algorithmic pool
-            try:
-                target_video_id = None
-                if track_id and len(track_id) == 11:
-                    target_video_id = track_id
-                
-                if not target_video_id and (title or artist):
-                    search_results = search_youtube(f"{title} {artist}", limit=1)
-                    if search_results:
-                        target_video_id = search_results[0].get('id')
-                        
-                if target_video_id:
-                    yt_pool = get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids, exploration=exploration_val, negative_artists=negative_artists)
-            except Exception as e:
-                print("YouTube Music related vibe recommendations failed:", e)
+            lb_pool = []
+            lfm_pool = []
+
+            from concurrent.futures import ThreadPoolExecutor
+            def _fetch_yt_pool():
+                try:
+                    target_video_id = None
+                    if track_id and len(track_id) == 11:
+                        target_video_id = track_id
+                    if not target_video_id and (title or artist):
+                        search_results = search_youtube(f"{title} {artist}", limit=1)
+                        if search_results:
+                            target_video_id = search_results[0].get('id')
+                    if target_video_id:
+                        return get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids, exploration=exploration_val, negative_artists=negative_artists)
+                except Exception as e:
+                    print("YouTube Music related vibe recommendations failed:", e)
+                return []
+
+            with ThreadPoolExecutor(max_workers=3) as rec_pool_exec:
+                yt_future = rec_pool_exec.submit(_fetch_yt_pool)
+                lb_future = rec_pool_exec.submit(get_listenbrainz_recommendations, artist, title, 10) if exploration_val >= 0.4 else None
+                lfm_future = rec_pool_exec.submit(get_lastfm_recommendations, title, artist, 10) if exploration_val >= 0.4 else None
+
+                # Try Spotify Recommendations API only if playing platform is Spotify
+                if platform == 'spotify':
+                    user_id = self.get_user_id()
+                    config = read_config(user_id)
+                    client_id = config.get('spotifyClientId')
+                    client_secret = config.get('spotifyClientSecret')
+                    if client_id and client_secret:
+                        try:
+                            token = get_spotify_user_token(user_id) or get_spotify_access_token(client_id, client_secret)
+                            if token:
+                                seed_id = track_id
+                                if not seed_id or not (len(seed_id) == 22 and seed_id.isalnum()):
+                                    search_url = f"https://api.spotify.com/v1/search?q={urllib.parse.quote(title + ' ' + artist)}&type=track&limit=1"
+                                    req = urllib.request.Request(search_url, headers={'Authorization': f'Bearer {token}'})
+                                    with urllib.request.urlopen(req, timeout=5) as res:
+                                        search_data = json.loads(res.read().decode('utf-8'))
+                                        tracks = search_data.get('tracks', {}).get('items', [])
+                                        if tracks:
+                                            seed_id = tracks[0].get('id')
+
+                                if seed_id and len(seed_id) == 22 and seed_id.isalnum():
+                                    recommend_url = f"https://api.spotify.com/v1/recommendations?seed_tracks={seed_id}&limit=20"
+                                    req = urllib.request.Request(recommend_url, headers={'Authorization': f'Bearer {token}'})
+                                    with urllib.request.urlopen(req, timeout=6) as res:
+                                        recommend_data = json.loads(res.read().decode('utf-8'))
+                                        for track in recommend_data.get('tracks', []):
+                                            t_name = track.get('name', '')
+                                            t_id = track.get('id', '')
+                                            if exclude_ids and t_id in exclude_ids:
+                                                continue
+                                            if is_vibe_polluted(t_name, seed_title=title, seed_artist=artist):
+                                                continue
+                                            artists = [a.get('name') for a in track.get('artists', [])]
+                                            artist_str = ", ".join(artists) if artists else 'Unknown Artist'
+                                            duration_ms = track.get('duration_ms', 0)
+                                            images = track.get('album', {}).get('images', [])
+                                            thumbnail = images[0].get('url') if images else ''
+
+                                            spotify_pool.append({
+                                                'id': t_id,
+                                                'title': t_name,
+                                                'artist': artist_str,
+                                                'duration': format_duration_ms(duration_ms),
+                                                'thumbnail': thumbnail,
+                                                'url': f"https://open.spotify.com/track/{track.get('id')}",
+                                                'platform': 'spotify'
+                                            })
+                        except Exception as e:
+                            print("Spotify recommendations failed:", e)
+
+                yt_pool = yt_future.result()
+                if lb_future:
+                    lb_pool = lb_future.result()
+                if lfm_future:
+                    lfm_pool = lfm_future.result()
 
             # Combine pools with exploration slider and diversity weighting
             extra_candidates = lb_pool + lfm_pool

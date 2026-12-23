@@ -3397,20 +3397,46 @@ function loadData() {
 
 // --- PERSISTENT PLAYBACK QUEUE & SESSION RECOVERY ---
 let lastSessionSaveTime = 0;
+let _saveSessionTimer = null;
+let _lastSavedQueueSig = '';
+
 function throttledSavePlaybackSession() {
   const now = Date.now();
-  if (now - lastSessionSaveTime > 3500) {
+  if (now - lastSessionSaveTime > 10000) {
     lastSessionSaveTime = now;
-    savePlaybackSession();
+    savePlaybackSession(false);
   }
 }
 
-function savePlaybackSession() {
+function _flushPlaybackSessionNow() {
   if (!state.playQueue || state.playQueue.length === 0) return;
+
+  const songId = state.currentSong ? (state.currentSong.id || '') : '';
+  const firstId = state.playQueue[0] ? (state.playQueue[0].id || '') : '';
+  const lastTrack = state.playQueue[state.playQueue.length - 1];
+  const lastId = lastTrack ? (lastTrack.id || '') : '';
+  const queueSig = `${state.playQueue.length}:${firstId}:${lastId}:${state.currentQueueIndex}:${songId}:${!!state.shuffle}:${state.repeat || 'none'}`;
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('aether_playback_pos', JSON.stringify({
+        playbackPosition: state.playbackPosition || 0,
+        duration: state.duration || 0,
+        savedAt: Date.now()
+      }));
+    }
+  } catch (e) {}
+
+  // Only re-serialize full queue payload when queue membership, track, or mode changed
+  if (queueSig === _lastSavedQueueSig) {
+    return;
+  }
+  _lastSavedQueueSig = queueSig;
+
   const session = {
     playQueue: state.playQueue,
-    unshuffledQueue: state.unshuffledQueue || null,
-    _cachedShuffledPlaylist: state._cachedShuffledPlaylist || null,
+    unshuffledQueue: (state.shuffle && Array.isArray(state.unshuffledQueue)) ? state.unshuffledQueue : null,
+    _cachedShuffledPlaylist: (state.shuffle && state._cachedShuffledPlaylist) ? state._cachedShuffledPlaylist : null,
     currentQueueIndex: state.currentQueueIndex,
     currentSong: state.currentSong,
     playbackPosition: state.playbackPosition || 0,
@@ -3421,20 +3447,46 @@ function savePlaybackSession() {
     savedAt: Date.now()
   };
 
+  let serialized = '';
   try {
-    localStorage.setItem('aether_playback_session', JSON.stringify(session));
+    serialized = JSON.stringify(session);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('aether_playback_session', serialized);
+    }
   } catch (e) {
     console.warn("Failed to save playback session to localStorage:", e);
   }
 
   // Also persist to backend cache asynchronously without blocking
-  try {
-    fetch('/api/queue-session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(session)
-    }).catch(() => {});
-  } catch (e) {}
+  if (serialized) {
+    try {
+      fetch('/api/queue-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: serialized
+      }).catch(() => {});
+    } catch (e) {}
+  }
+}
+
+function savePlaybackSession(immediate = false) {
+  if (!state.playQueue || state.playQueue.length === 0) return;
+  if (_saveSessionTimer) {
+    clearTimeout(_saveSessionTimer);
+    _saveSessionTimer = null;
+  }
+  if (immediate) {
+    _flushPlaybackSessionNow();
+    return;
+  }
+  _saveSessionTimer = setTimeout(() => {
+    _saveSessionTimer = null;
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(() => _flushPlaybackSessionNow(), { timeout: 500 });
+    } else {
+      _flushPlaybackSessionNow();
+    }
+  }, 350);
 }
 
 async function restorePlaybackSession() {
@@ -3561,11 +3613,11 @@ async function restorePlaybackSession() {
 }
 
 window.addEventListener('beforeunload', () => {
-  savePlaybackSession();
+  savePlaybackSession(true);
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
-    savePlaybackSession();
+    savePlaybackSession(true);
   }
 });
 
@@ -6652,10 +6704,18 @@ function animateTrackMetadataUpdate(song, isDjTransition = false) {
       animTargets.forEach(el => {
         el.classList.remove('track-anim-smooth-out');
         el.classList.add('track-anim-smooth-in-init');
-        void el.offsetWidth;
-        el.classList.remove('track-anim-smooth-in-init');
-        el.classList.add('track-anim-smooth-in-active');
       });
+      const finishSmoothIn = () => {
+        animTargets.forEach(el => {
+          el.classList.remove('track-anim-smooth-in-init');
+          el.classList.add('track-anim-smooth-in-active');
+        });
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(finishSmoothIn));
+      } else {
+        finishSmoothIn();
+      }
 
       metadataAnimTimer2 = setTimeout(() => {
         cleanAllAnimClasses();
@@ -6670,10 +6730,18 @@ function animateTrackMetadataUpdate(song, isDjTransition = false) {
       animTargets.forEach(el => {
         el.classList.remove('track-anim-quick-out');
         el.classList.add('track-anim-quick-in-init');
-        void el.offsetWidth;
-        el.classList.remove('track-anim-quick-in-init');
-        el.classList.add('track-anim-quick-in-active');
       });
+      const finishQuickIn = () => {
+        animTargets.forEach(el => {
+          el.classList.remove('track-anim-quick-in-init');
+          el.classList.add('track-anim-quick-in-active');
+        });
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(finishQuickIn));
+      } else {
+        finishQuickIn();
+      }
 
       metadataAnimTimer2 = setTimeout(() => {
         cleanAllAnimClasses();
@@ -9107,109 +9175,137 @@ function isDuplicateTrack(track, seedTrack) {
   return false;
 }
 
+let _recDebounceTimer = null;
+let _recAbortController = null;
+
 async function fetchAndRenderRecommendations(song) {
+  if (!song || !song.title) return;
   const section = document.getElementById('recommendationsSection');
   const grid = document.getElementById('recommendationsGrid');
   const seedText = document.getElementById('recommendationSeedText');
   const rightVibesSec = document.getElementById('rightVibesSection');
   const rightVibesList = document.getElementById('rightVibesList');
-  
-  if (section && seedText) {
+  const isSearchTabActive = state.activeTab === 'search';
+
+  if (_recDebounceTimer) {
+    clearTimeout(_recDebounceTimer);
+    _recDebounceTimer = null;
+  }
+  if (_recAbortController) {
+    try { _recAbortController.abort(); } catch (e) {}
+    _recAbortController = null;
+  }
+
+  if (isSearchTabActive && section && seedText) {
     section.style.display = 'block';
     seedText.textContent = `${song.title} - ${song.artist || 'Unknown'}`;
   }
-  if (grid) {
+  if (isSearchTabActive && grid) {
     grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">Curating similar vibes...</div>';
   }
   if (rightVibesSec && rightVibesList) {
     rightVibesSec.style.display = 'block';
     rightVibesList.innerHTML = '<div style="font-size: 0.75rem; color: var(--text-secondary); text-align: center; padding: 10px;">Finding vibes...</div>';
   }
-  
-  try {
-    const url = `/api/recommendations?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist || '')}&platform=${song.platform}&track_id=${song.id || ''}`;
-    const response = await fetch(url);
-    if (!response.ok) throw new Error('Failed to fetch recommendations');
-    
-    const data = await response.json();
-    if (grid) grid.innerHTML = '';
-    if (rightVibesList) rightVibesList.innerHTML = '';
-    
-    if (!data || data.length === 0) {
-      if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">No similar vibes found.</div>';
-      if (rightVibesSec) rightVibesSec.style.display = 'none';
-      return;
-    }
-    
-    const filteredTracks = data.filter(track => !isDuplicateTrack(track, song));
-    
-    if (filteredTracks.length === 0) {
-      if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">No similar vibes found.</div>';
-      if (rightVibesSec) rightVibesSec.style.display = 'none';
-      return;
-    }
-    
-    state.currentVibeTracks = filteredTracks;
-    
-    // Render search tab grid cards with filteredTracks as queue context
-    if (grid) {
-      filteredTracks.forEach(track => {
-        const card = createSongCard(track, filteredTracks);
-        grid.appendChild(card);
-      });
-    }
 
-    // Set up Play Vibe Radio button on Search tab
-    const btnPlayAll = document.getElementById('btnPlayAllRecommendations');
-    if (btnPlayAll) {
-      btnPlayAll.onclick = () => {
-        if (state.currentVibeTracks && state.currentVibeTracks.length > 0) {
-          state.playQueue = [...state.currentVibeTracks];
-          playSong(state.currentVibeTracks[0], 0);
-          showToast(`Playing Similar Vibes radio (${state.currentVibeTracks.length} tracks)`);
-        }
-      };
-    }
+  _recDebounceTimer = setTimeout(async () => {
+    _recDebounceTimer = null;
+    if (state.currentSong && state.currentSong.id !== song.id) return;
 
-    // Render Right Sidebar mini vibe rows
-    if (rightVibesSec && rightVibesList) {
-      rightVibesSec.style.display = 'block';
-      filteredTracks.slice(0, 5).forEach((track, idx) => {
-        const row = document.createElement('div');
-        row.className = 'right-vibe-row';
-        row.title = `Play: ${track.title} - ${track.artist}`;
-        row.innerHTML = `
-          <div class="right-vibe-thumb">
-            <img src="${track.thumbnail || 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=100'}" alt="Thumb" loading="lazy">
-          </div>
-          <div class="right-vibe-info">
-            <div class="right-vibe-title">${track.title}</div>
-            <div class="right-vibe-artist">${track.artist || 'Unknown'}</div>
-          </div>
-          <div class="right-vibe-play-icon">
-            <svg viewBox="0 0 24 24" fill="currentColor" style="width: 12px; height: 12px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-          </div>
-        `;
-        row.onclick = () => {
-          playSongList(filteredTracks, idx);
-        };
-        rightVibesList.appendChild(row);
-      });
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    _recAbortController = controller;
 
-      const btnRightPlay = document.getElementById('btnRightPlayAllVibes');
-      if (btnRightPlay) {
-        btnRightPlay.onclick = () => {
+    try {
+      const url = `/api/recommendations?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist || '')}&platform=${song.platform}&track_id=${song.id || ''}`;
+      const response = await fetch(url, controller ? { signal: controller.signal } : undefined);
+      if (!response.ok) throw new Error('Failed to fetch recommendations');
+
+      const data = await response.json();
+      if (state.currentSong && state.currentSong.id !== song.id) return;
+      if (grid) grid.innerHTML = '';
+      if (rightVibesList) rightVibesList.innerHTML = '';
+
+      if (!data || data.length === 0) {
+        if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">No similar vibes found.</div>';
+        if (rightVibesSec) rightVibesSec.style.display = 'none';
+        return;
+      }
+
+      const filteredTracks = data.filter(track => !isDuplicateTrack(track, song));
+
+      if (filteredTracks.length === 0) {
+        if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">No similar vibes found.</div>';
+        if (rightVibesSec) rightVibesSec.style.display = 'none';
+        return;
+      }
+
+      state.currentVibeTracks = filteredTracks;
+
+      // Render search tab grid cards via DocumentFragment
+      if (grid) {
+        const gridFrag = (typeof document.createDocumentFragment === 'function') ? document.createDocumentFragment() : grid;
+        filteredTracks.forEach(track => {
+          const card = createSongCard(track, filteredTracks);
+          gridFrag.appendChild(card);
+        });
+        if (gridFrag !== grid) grid.appendChild(gridFrag);
+      }
+
+      // Set up Play Vibe Radio button on Search tab
+      const btnPlayAll = document.getElementById('btnPlayAllRecommendations');
+      if (btnPlayAll) {
+        btnPlayAll.onclick = () => {
           if (state.currentVibeTracks && state.currentVibeTracks.length > 0) {
-            playSongList(state.currentVibeTracks, 0);
+            state.playQueue = [...state.currentVibeTracks];
+            playSong(state.currentVibeTracks[0], 0);
+            showToast(`Playing Similar Vibes radio (${state.currentVibeTracks.length} tracks)`);
           }
         };
       }
+
+      // Render Right Sidebar mini vibe rows via DocumentFragment
+      if (rightVibesSec && rightVibesList) {
+        rightVibesSec.style.display = 'block';
+        const vibeFrag = (typeof document.createDocumentFragment === 'function') ? document.createDocumentFragment() : rightVibesList;
+        filteredTracks.slice(0, 5).forEach((track, idx) => {
+          const row = document.createElement('div');
+          row.className = 'right-vibe-row';
+          row.title = `Play: ${track.title} - ${track.artist}`;
+          row.innerHTML = `
+            <div class="right-vibe-thumb">
+              <img src="${track.thumbnail || 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?q=80&w=100'}" alt="Thumb" loading="lazy">
+            </div>
+            <div class="right-vibe-info">
+              <div class="right-vibe-title">${track.title}</div>
+              <div class="right-vibe-artist">${track.artist || 'Unknown'}</div>
+            </div>
+            <div class="right-vibe-play-icon">
+              <svg viewBox="0 0 24 24" fill="currentColor" style="width: 12px; height: 12px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+            </div>
+          `;
+          row.onclick = () => {
+            playSongList(filteredTracks, idx);
+          };
+          vibeFrag.appendChild(row);
+        });
+        if (vibeFrag !== rightVibesList) rightVibesList.appendChild(vibeFrag);
+
+        const btnRightPlay = document.getElementById('btnRightPlayAllVibes');
+        if (btnRightPlay) {
+          btnRightPlay.onclick = () => {
+            if (state.currentVibeTracks && state.currentVibeTracks.length > 0) {
+              playSongList(state.currentVibeTracks, 0);
+            }
+          };
+        }
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      console.error("Vibe recommendations error:", err);
+      if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">Failed to load similar vibes.</div>';
+      if (rightVibesSec) rightVibesSec.style.display = 'none';
     }
-  } catch (err) {
-    console.error("Vibe recommendations error:", err);
-    if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">Failed to load similar vibes.</div>';
-    if (rightVibesSec) rightVibesSec.style.display = 'none';
-  }
+  }, 500);
 }
 
 function escapeHtml(str) {
@@ -9413,72 +9509,95 @@ function renderQueueUI() {
   }
 
   queueList.innerHTML = '';
-  upcomingTracks.forEach((track, offset) => {
-    const queueIndex = state.currentQueueIndex + 1 + offset;
-    const item = document.createElement('div');
-    item.className = 'spotify-queue-item';
-    item.title = `Play next: ${track.title} - ${track.artist || ''}`;
+  const initialRenderLimit = 60;
+  const renderQueueBatch = (startOffset, endOffset) => {
+    const useFrag = (typeof document.createDocumentFragment === 'function');
+    const frag = useFrag ? document.createDocumentFragment() : queueList;
+    const slice = upcomingTracks.slice(startOffset, endOffset);
+    slice.forEach((track, localIdx) => {
+      const offset = startOffset + localIdx;
+      const queueIndex = state.currentQueueIndex + 1 + offset;
+      const item = document.createElement('div');
+      item.className = 'spotify-queue-item';
+      item.title = `Play next: ${track.title} - ${track.artist || ''}`;
 
-    const thumbHtml = track.thumbnail
-      ? `<img src="${track.thumbnail}" alt="Cover" loading="lazy">`
-      : `<div class="spotify-queue-thumb-placeholder"><svg viewBox="0 0 24 24" fill="currentColor" style="width:16px;height:16px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></div>`;
+      const thumbHtml = track.thumbnail
+        ? `<img src="${track.thumbnail}" alt="Cover" loading="lazy">`
+        : `<div class="spotify-queue-thumb-placeholder"><svg viewBox="0 0 24 24" fill="currentColor" style="width:16px;height:16px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></div>`;
 
-    item.innerHTML = `
-      <div class="queue-item-thumb">
-        ${thumbHtml}
-        <div class="queue-item-hover-play">
-          <svg viewBox="0 0 24 24" fill="currentColor" style="width: 14px; height: 14px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+      item.innerHTML = `
+        <div class="queue-item-thumb">
+          ${thumbHtml}
+          <div class="queue-item-hover-play">
+            <svg viewBox="0 0 24 24" fill="currentColor" style="width: 14px; height: 14px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+          </div>
         </div>
-      </div>
-      <div class="queue-item-info">
-        <div class="queue-item-title">${escapeHtml(track.title)}</div>
-        <div class="queue-item-artist">${escapeHtml(track.artist || 'Unknown')}</div>
-      </div>
-      <div class="queue-item-right">
-        <span class="queue-item-duration">${track.duration || '3:00'}</span>
-        <button class="queue-item-remove-btn" title="Remove from queue">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-        </button>
-      </div>
-    `;
+        <div class="queue-item-info">
+          <div class="queue-item-title">${escapeHtml(track.title)}</div>
+          <div class="queue-item-artist">${escapeHtml(track.artist || 'Unknown')}</div>
+        </div>
+        <div class="queue-item-right">
+          <span class="queue-item-duration">${track.duration || '3:00'}</span>
+          <button class="queue-item-remove-btn" title="Remove from queue">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+      `;
 
-    item.addEventListener('click', (e) => {
-      if (e.target.closest('.queue-item-remove-btn')) return;
-      // If clicking an upcoming track deeper in the queue, promote it to immediately follow currentQueueIndex
-      // This preserves all past played tracks in history so "Previous" always returns to the prior track!
-      if (queueIndex > state.currentQueueIndex + 1) {
-        const [selectedTrack] = state.playQueue.splice(queueIndex, 1);
-        state.playQueue.splice(state.currentQueueIndex + 1, 0, selectedTrack);
-        playSong(selectedTrack, state.currentQueueIndex + 1);
-      } else {
-        playSong(track, queueIndex);
-      }
-    });
-
-    const removeBtn = item.querySelector('.queue-item-remove-btn');
-    if (removeBtn) {
-      removeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const removed = state.playQueue.splice(queueIndex, 1)[0];
-        if (state.unshuffledQueue && removed) {
-          const uIdx = state.unshuffledQueue.findIndex(s =>
-            (removed._queueUid && s._queueUid === removed._queueUid) ||
-            (removed.id && s.id === removed.id)
-          );
-          if (uIdx !== -1) {
-            state.unshuffledQueue.splice(uIdx, 1);
-          }
+      item.addEventListener('click', (e) => {
+        if (e.target.closest('.queue-item-remove-btn')) return;
+        // If clicking an upcoming track deeper in the queue, promote it to immediately follow currentQueueIndex
+        // This preserves all past played tracks in history so "Previous" always returns to the prior track!
+        if (queueIndex > state.currentQueueIndex + 1) {
+          const [selectedTrack] = state.playQueue.splice(queueIndex, 1);
+          state.playQueue.splice(state.currentQueueIndex + 1, 0, selectedTrack);
+          playSong(selectedTrack, state.currentQueueIndex + 1);
+        } else {
+          playSong(track, queueIndex);
         }
-        renderQueueUI();
-        if (window.AetherJam && window.AetherJam.isActive && typeof window.AetherJam.broadcastQueue === 'function') {
-          window.AetherJam.broadcastQueue(state.playQueue, state.currentQueueIndex);
-        }
-        showToast('Removed from queue');
       });
-    }
 
-    queueList.appendChild(item);
-  });
+      const removeBtn = item.querySelector('.queue-item-remove-btn');
+      if (removeBtn) {
+        removeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const removed = state.playQueue.splice(queueIndex, 1)[0];
+          if (state.unshuffledQueue && removed) {
+            const uIdx = state.unshuffledQueue.findIndex(s =>
+              (removed._queueUid && s._queueUid === removed._queueUid) ||
+              (removed.id && s.id === removed.id)
+            );
+            if (uIdx !== -1) {
+              state.unshuffledQueue.splice(uIdx, 1);
+            }
+          }
+          renderQueueUI();
+          if (window.AetherJam && window.AetherJam.isActive && typeof window.AetherJam.broadcastQueue === 'function') {
+            window.AetherJam.broadcastQueue(state.playQueue, state.currentQueueIndex);
+          }
+          showToast('Removed from queue');
+        });
+      }
+
+      frag.appendChild(item);
+    });
+    return useFrag ? frag : null;
+  };
+
+  const initialFrag = renderQueueBatch(0, initialRenderLimit);
+  if (initialFrag) queueList.appendChild(initialFrag);
+
+  if (upcomingTracks.length > initialRenderLimit) {
+    const showMoreBtn = document.createElement('button');
+    showMoreBtn.className = 'btn btn-sm btn-outline';
+    showMoreBtn.style.cssText = 'width: 100%; margin: 8px 0 4px; opacity: 0.85;';
+    showMoreBtn.textContent = `Show ${upcomingTracks.length - initialRenderLimit} more tracks`;
+    showMoreBtn.addEventListener('click', () => {
+      showMoreBtn.remove();
+      queueList.appendChild(renderQueueBatch(initialRenderLimit, upcomingTracks.length));
+    });
+    queueList.appendChild(showMoreBtn);
+  }
 }
 
 async function renderRecentUI(forceRefresh = false) {
@@ -10150,7 +10269,19 @@ function logPlayHistory(song) {
 }
 
 // --- RIGHT-SIDE PANEL SYNCHRONIZATION ---
+let _rightArtistDebounceTimer = null;
+let _rightArtistAbortController = null;
+
 async function updateRightSidebar(song) {
+  if (_rightArtistDebounceTimer) {
+    clearTimeout(_rightArtistDebounceTimer);
+    _rightArtistDebounceTimer = null;
+  }
+  if (_rightArtistAbortController) {
+    try { _rightArtistAbortController.abort(); } catch (e) {}
+    _rightArtistAbortController = null;
+  }
+
   if (!song) {
     document.getElementById('rightNowPlayingSection').style.display = 'none';
     document.getElementById('aboutArtistSection').style.display = 'none';
@@ -10168,8 +10299,8 @@ async function updateRightSidebar(song) {
     document.getElementById('rightAlbumArtImg').style.display = 'none';
   }
 
-  // 1.1 Render DJ Audio Analysis & Waveform
-  if (typeof renderTrackDjAnalysis === 'function') {
+  // 1.1 Render DJ Audio Analysis & Waveform (avoid duplicate analysis if playSong already started it for this song)
+  if (typeof renderTrackDjAnalysis === 'function' && currentAnalysisTrackId !== song.id) {
     renderTrackDjAnalysis(song);
   }
 
@@ -10224,39 +10355,50 @@ async function updateRightSidebar(song) {
       };
     }
 
-    try {
-      const artistRes = await fetch(`/api/artist?name=${encodeURIComponent(song.artist)}&platform=${song.platform || 'youtube'}`);
-      if (artistRes.ok) {
-        const artist = await artistRes.json();
-        const followersText = artist.followers || 'Artist Profile';
-        document.getElementById('aboutArtistFollowersText').textContent = followersText;
-        if (mobileFollowers) mobileFollowers.textContent = followersText;
-        
-        // Show verified badge for Spotify platform
-        const badge = document.getElementById('artistVerifiedBadge');
-        const mobileBadge = document.getElementById('mobileNpArtistVerifiedBadge');
-        const showBadge = (artist.platform === 'spotify' || song.platform === 'spotify');
-        if (badge) badge.style.display = showBadge ? 'inline-block' : 'none';
-        if (mobileBadge) mobileBadge.style.display = showBadge ? 'inline-block' : 'none';
+    _rightArtistDebounceTimer = setTimeout(async () => {
+      _rightArtistDebounceTimer = null;
+      if (state.currentSong && state.currentSong.id !== song.id) return;
+      const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      _rightArtistAbortController = controller;
+      try {
+        const artistRes = await fetch(
+          `/api/artist?name=${encodeURIComponent(song.artist)}&platform=${song.platform || 'youtube'}`,
+          controller ? { signal: controller.signal } : undefined
+        );
+        if (state.currentSong && state.currentSong.id !== song.id) return;
+        if (artistRes.ok) {
+          const artist = await artistRes.json();
+          const followersText = artist.followers || 'Artist Profile';
+          document.getElementById('aboutArtistFollowersText').textContent = followersText;
+          if (mobileFollowers) mobileFollowers.textContent = followersText;
+          
+          // Show verified badge for Spotify platform
+          const badge = document.getElementById('artistVerifiedBadge');
+          const mobileBadge = document.getElementById('mobileNpArtistVerifiedBadge');
+          const showBadge = (artist.platform === 'spotify' || song.platform === 'spotify');
+          if (badge) badge.style.display = showBadge ? 'inline-block' : 'none';
+          if (mobileBadge) mobileBadge.style.display = showBadge ? 'inline-block' : 'none';
 
-        if (artist.thumbnail) {
-          document.getElementById('aboutArtistAvatarImg').src = artist.thumbnail;
-          document.getElementById('aboutArtistAvatarImg').style.display = 'block';
-          if (mobileAvatar) {
-            mobileAvatar.src = artist.thumbnail;
-            mobileAvatar.style.display = 'block';
+          if (artist.thumbnail) {
+            document.getElementById('aboutArtistAvatarImg').src = artist.thumbnail;
+            document.getElementById('aboutArtistAvatarImg').style.display = 'block';
+            if (mobileAvatar) {
+              mobileAvatar.src = artist.thumbnail;
+              mobileAvatar.style.display = 'block';
+            }
+          } else {
+            document.getElementById('aboutArtistAvatarImg').style.display = 'none';
+            if (mobileAvatar) mobileAvatar.style.display = 'none';
           }
         } else {
-          document.getElementById('aboutArtistAvatarImg').style.display = 'none';
-          if (mobileAvatar) mobileAvatar.style.display = 'none';
+          document.getElementById('aboutArtistFollowersText').textContent = 'Artist Profile';
+          if (mobileFollowers) mobileFollowers.textContent = 'Artist Profile';
         }
-      } else {
-        document.getElementById('aboutArtistFollowersText').textContent = 'Artist Profile';
-        if (mobileFollowers) mobileFollowers.textContent = 'Artist Profile';
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        console.error("Error loading sidebar artist details:", err);
       }
-    } catch (err) {
-      console.error("Error loading sidebar artist details:", err);
-    }
+    }, 250);
   } else {
     artistSec.style.display = 'none';
     if (mobileArtistSec) mobileArtistSec.style.display = 'none';
@@ -11028,35 +11170,48 @@ function playOfflineTrack(song, options = {}) {
   });
 }
 
+let _cacheStreamTimer = null;
+
 async function cacheStreamTrack(song) {
   if (!state.smartCacheEnabled || !song || !song.id) return;
   if (state.downloadedTrackIds.has(song.id) || state.downloadingTrackIds.has(song.id)) return;
 
-  state.downloadingTrackIds.add(song.id);
-  try {
-    const res = await fetch('/api/offline/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ song, isCache: true })
-    });
-    if (res.ok) {
-      const result = await res.json();
-      if (result.success && result.track) {
-        state.downloadedTrackIds.add(song.id);
-        updateOfflineUIBadges();
-        refreshOfflineStatsSilently();
-      } else if (result.isBotChallenge) {
-        if (Date.now() - (window._lastBotToastTime || 0) > 20 * 60 * 1000) {
-          window._lastBotToastTime = Date.now();
-          showToast("Smart Cache paused: YouTube bot check detected. Add cookies.txt in Settings to resume.");
+  if (_cacheStreamTimer) {
+    clearTimeout(_cacheStreamTimer);
+    _cacheStreamTimer = null;
+  }
+
+  _cacheStreamTimer = setTimeout(async () => {
+    _cacheStreamTimer = null;
+    if (!state.smartCacheEnabled || !state.currentSong || state.currentSong.id !== song.id) return;
+    if (state.downloadedTrackIds.has(song.id) || state.downloadingTrackIds.has(song.id)) return;
+
+    state.downloadingTrackIds.add(song.id);
+    try {
+      const res = await fetch('/api/offline/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ song, isCache: true })
+      });
+      if (res.ok) {
+        const result = await res.json();
+        if (result.success && result.track) {
+          state.downloadedTrackIds.add(song.id);
+          updateOfflineUIBadges();
+          refreshOfflineStatsSilently();
+        } else if (result.isBotChallenge) {
+          if (Date.now() - (window._lastBotToastTime || 0) > 20 * 60 * 1000) {
+            window._lastBotToastTime = Date.now();
+            showToast("Smart Cache paused: YouTube bot check detected. Add cookies.txt in Settings to resume.");
+          }
         }
       }
+    } catch (e) {
+      console.warn("Smart cache error for track:", song.title, e);
+    } finally {
+      state.downloadingTrackIds.delete(song.id);
     }
-  } catch (e) {
-    console.warn("Smart cache error for track:", song.title, e);
-  } finally {
-    state.downloadingTrackIds.delete(song.id);
-  }
+  }, 2500);
 }
 
 async function downloadSingleTrack(song) {

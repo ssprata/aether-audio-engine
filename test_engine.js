@@ -167,6 +167,7 @@ const sandbox = {
     querySelector: () => mockElement(),
     querySelectorAll: () => [],
     createElement: () => mockElement(),
+    createDocumentFragment: () => mockElement(),
     body: mockElement()
   },
   navigator: { userAgent: 'node', onLine: true },
@@ -628,8 +629,61 @@ setTimeout(async () => {
   sandbox.document.getElementById = origGetEl;
   console.log(' -> PASSED: NaN:NaN guard, progress loop fallback, and stream recovery seek verified');
 
+  // Test 12: Queue UI render batch cap & non-blocking session persistence on playSong
+  console.log('[Test 12] Testing Queue UI batch cap and deferred playback session save...');
+  let syncSessionWritesDuringPlay = 0;
+  const origSetItem = sandbox.localStorage.setItem;
+  sandbox.localStorage.setItem = (k, v) => {
+    if (k === 'aether_playback_session') syncSessionWritesDuringPlay++;
+    return origSetItem ? origSetItem(k, v) : undefined;
+  };
+  let renderedChildren = [];
+  const origGetElTest12 = sandbox.document.getElementById;
+  sandbox.document.getElementById = (id) => {
+    if (id === 'spotifyQueueList') {
+      return {
+        children: renderedChildren,
+        set innerHTML(_) { renderedChildren = []; },
+        appendChild(node) {
+          if (node && Array.isArray(node.children)) {
+            renderedChildren.push(...node.children);
+          } else {
+            renderedChildren.push(node);
+          }
+        }
+      };
+    }
+    return origGetElTest12(id);
+  };
+  sandbox.document.createDocumentFragment = () => ({
+    children: [],
+    appendChild(child) { this.children.push(child); return child; }
+  });
+  sandbox.document.createElement = () => {
+    const el = mockElement();
+    el.textContent = '';
+    return el;
+  };
+  state.playQueue = Array.from({ length: 120 }, (_, i) => ({
+    id: `largeQ_${i}`,
+    title: `Song ${i}`,
+    artist: 'Artist',
+    duration: '3:00',
+    platform: 'youtube'
+  }));
+  state.currentQueueIndex = 0;
+  syncSessionWritesDuringPlay = 0;
+  sandbox.playSong(state.playQueue[0], 0, { silent: true });
+  assert.strictEqual(syncSessionWritesDuringPlay, 0, 'playSong must defer heavy JSON session serialization off the synchronous input thread');
+  assert.strictEqual(renderedChildren.length, 61, 'renderQueueUI must cap initial DOM nodes to 60 upcoming tracks + 1 Show more button');
+  state.isPlaying = false;
+  sandbox.stopActivePlayback();
+  sandbox.document.getElementById = origGetElTest12;
+  sandbox.localStorage.setItem = origSetItem;
+  console.log(' -> PASSED: Queue UI batch cap and deferred playback session save verified');
+
   console.log('\n============================================================');
-  console.log('ALL 11 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
+  console.log('ALL 12 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
   console.log('============================================================\n');
   process.exit(0);
 }, 30);
