@@ -881,25 +881,46 @@ def get_listenbrainz_recommendations(artist, title='', limit=10):
                 if t_name and a_name:
                     results.append({'title': t_name, 'artist': a_name, 'source': 'listenbrainz'})
 
-        # Sitewide recordings fallback if user listens empty or not configured
-        if not results:
-            url = "https://api.listenbrainz.org/1/stats/sitewide/recordings"
-            req = urllib.request.Request(url, headers={'User-Agent': 'AetherPlayer/2.0'})
-            with urllib.request.urlopen(req, timeout=2.5) as res:
-                data = json.loads(res.read().decode('utf-8'))
-            for item in data.get('payload', {}).get('recordings', [])[:limit]:
-                t_name = item.get('track_name')
-                a_name = item.get('artist_name')
-                if t_name and a_name:
-                    results.append({'title': t_name, 'artist': a_name, 'source': 'listenbrainz'})
-
         _RECOMMENDATION_SOURCE_CACHE[cache_key] = (results, now + 3600)
     except Exception as e:
         print(f"[ListenBrainz recommendation note] {e}")
     return results
 
+def get_track_removal_count(penalties, track_id='', title='', artist=''):
+    """Look up how many times a track has been removed from queue by normalized key or track ID."""
+    if not isinstance(penalties, dict) or not penalties:
+        return 0
+    best_count = 0
+    norm_key = normalize_track_key(title, artist) if (title or artist) else ''
+    if norm_key and norm_key in penalties:
+        entry = penalties.get(norm_key)
+        if isinstance(entry, dict):
+            best_count = max(best_count, int(entry.get('count', 0) or 0))
+        elif isinstance(entry, (int, float)):
+            best_count = max(best_count, int(entry))
+    if track_id:
+        tid_str = str(track_id)
+        for entry in penalties.values():
+            if isinstance(entry, dict) and tid_str in (entry.get('ids') or []):
+                best_count = max(best_count, int(entry.get('count', 0) or 0))
+    return best_count
+
+def is_track_filtered_by_removal(penalties, track_id='', title='', artist='', match_score=0.0):
+    """Return True if track is permanently blocked (3+ removals) or suppressed (1-2 removals & <95% match)."""
+    count = get_track_removal_count(penalties, track_id=track_id, title=title, artist=artist)
+    if count >= 3:
+        return True
+    if count > 0:
+        try:
+            score_val = float(match_score or 0.0)
+        except (TypeError, ValueError):
+            score_val = 0.0
+        if score_val < 0.95:
+            return True
+    return False
+
 # Get related tracks from YouTube Music algorithmic radio (same vibe, no duplicates/slowed/reverb)
-def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist='', limit=15, exclude_ids=None, exploration=0.5, negative_artists=None):
+def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist='', limit=15, exclude_ids=None, exploration=0.5, negative_artists=None, removed_penalties=None):
     try:
         # Invoking radio=True triggers YouTube Music's machine-learned song radio algorithm
         playlist = ytmusic.get_watch_playlist(videoId=video_id, radio=True, limit=50)
@@ -929,7 +950,9 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
             elif isinstance(negative_artists, str):
                 neg_artists_set = {x.strip().lower() for x in negative_artists.split(',') if x.strip()}
         
-        def process_candidate_list(cand_list):
+        hop1_rank = 0
+        def process_candidate_list(cand_list, source_hop=1):
+            nonlocal hop1_rank
             for item in cand_list:
                 item_id = item.get('videoId')
                 if not item_id or item_id in seen_ids:
@@ -954,6 +977,27 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                 if neg_artists_set and main_artist in neg_artists_set:
                     continue
 
+                clean_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', raw_title, flags=re.I).strip()
+                clean_title = re.sub(r'\s*-\s*topic\s*$', '', clean_title, flags=re.I).strip()
+
+                seed_art_lower = (seed_artist or '').strip().lower()
+                is_same_seed_artist = bool(seed_art_lower and (main_artist == seed_art_lower or seed_art_lower in artist_name.lower()))
+                if source_hop == 1:
+                    if is_same_seed_artist and hop1_rank < 8:
+                        match_score = 0.96
+                    else:
+                        match_score = max(0.75, round(0.99 - hop1_rank * 0.01, 3))
+                    hop1_rank += 1
+                elif source_hop == 2:
+                    match_score = 0.82
+                else:
+                    match_score = 0.72
+
+                if removed_penalties and is_track_filtered_by_removal(
+                    removed_penalties, track_id=item_id, title=(clean_title or raw_title), artist=artist_name, match_score=match_score
+                ):
+                    continue
+
                 # Artist diversity cap: max 1 other song by the seed artist
                 if seed_artist and main_artist == seed_artist.lower():
                     if artist_counts.get(main_artist, 0) >= 1:
@@ -972,9 +1016,6 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                     thumbnail = thumbnails[-1].get('url', '')
                 elif isinstance(thumbnails, dict):
                     thumbnail = thumbnails.get('url', '')
-                    
-                clean_title = re.sub(r'\s*[\(\[][^\]\)]*(official|video|lyric|audio|hd|4k|hq)[^\]\)]*[\)\]]\s*', '', raw_title, flags=re.I).strip()
-                clean_title = re.sub(r'\s*-\s*topic\s*$', '', clean_title, flags=re.I).strip()
                 
                 track_data = {
                     'id': item_id,
@@ -983,7 +1024,8 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                     'duration': duration,
                     'thumbnail': thumbnail,
                     'url': f"https://music.youtube.com/watch?v={item_id}",
-                    'platform': platform if platform in ('youtube', 'spotify') else 'youtube'
+                    'platform': platform if platform in ('youtube', 'spotify') else 'youtube',
+                    'matchScore': match_score
                 }
                 if platform == 'spotify':
                     track_data['isFallback'] = True
@@ -992,7 +1034,7 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                 if len(related) >= limit:
                     break
 
-        process_candidate_list(tracks)
+        process_candidate_list(tracks, source_hop=1)
 
         # 2-hop exploration if candidate pool runs low
         if len(related) < limit and tracks:
@@ -1003,7 +1045,7 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                 try:
                     hop_pl = ytmusic.get_watch_playlist(videoId=hop_id, radio=True, limit=25)
                     hop_tracks = hop_pl.get('tracks', [])
-                    process_candidate_list(hop_tracks)
+                    process_candidate_list(hop_tracks, source_hop=2)
                 except Exception:
                     pass
 
@@ -1021,7 +1063,7 @@ def get_related_tracks(video_id, platform='youtube', seed_title='', seed_artist=
                         'length': sc.get('duration', '3:00'),
                         'thumbnail': sc.get('thumbnails', [{}])[-1].get('url', '') if sc.get('thumbnails') else ''
                     })
-                process_candidate_list(formatted_cands)
+                process_candidate_list(formatted_cands, source_hop=3)
             except Exception:
                 pass
 
@@ -2954,7 +2996,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 'username': config.get('username', 'Music Enthusiast'),
                 'avatar': config.get('avatar', 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?q=80&w=200&auto=format&fit=crop'),
                 'currentTheme': config.get('currentTheme', None),
-                'customThemes': config.get('customThemes', [])
+                'customThemes': config.get('customThemes', []),
+                'removedTrackPenalties': config.get('removedTrackPenalties', {})
             }
             self.wfile.write(json.dumps(res).encode('utf-8'))
             return
@@ -3247,6 +3290,10 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
             lb_pool = []
             lfm_pool = []
 
+            user_id = self.get_user_id()
+            config = read_config(user_id)
+            removed_penalties = config.get('removedTrackPenalties') or {}
+
             from concurrent.futures import ThreadPoolExecutor
             def _fetch_yt_pool():
                 try:
@@ -3258,7 +3305,7 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         if search_results:
                             target_video_id = search_results[0].get('id')
                     if target_video_id:
-                        return get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids, exploration=exploration_val, negative_artists=negative_artists)
+                        return get_related_tracks(target_video_id, platform=platform, seed_title=title, seed_artist=artist, limit=limit_val, exclude_ids=exclude_ids, exploration=exploration_val, negative_artists=negative_artists, removed_penalties=removed_penalties)
                 except Exception as e:
                     print("YouTube Music related vibe recommendations failed:", e)
                 return []
@@ -3270,8 +3317,6 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
 
                 # Try Spotify Recommendations API only if playing platform is Spotify
                 if platform == 'spotify':
-                    user_id = self.get_user_id()
-                    config = read_config(user_id)
                     client_id = config.get('spotifyClientId')
                     client_secret = config.get('spotifyClientSecret')
                     if client_id and client_secret:
@@ -3306,15 +3351,19 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                                             images = track.get('album', {}).get('images', [])
                                             thumbnail = images[0].get('url') if images else ''
 
-                                            spotify_pool.append({
-                                                'id': t_id,
-                                                'title': t_name,
-                                                'artist': artist_str,
-                                                'duration': format_duration_ms(duration_ms),
-                                                'thumbnail': thumbnail,
-                                                'url': f"https://open.spotify.com/track/{track.get('id')}",
-                                                'platform': 'spotify'
-                                            })
+                                            sp_rank = len(spotify_pool)
+                                            sp_score = 0.96 if (sp_rank < 3 or (artist and artist.strip().lower() in artist_str.lower())) else 0.86
+                                            if not is_track_filtered_by_removal(removed_penalties, track_id=t_id, title=t_name, artist=artist_str, match_score=sp_score):
+                                                spotify_pool.append({
+                                                    'id': t_id,
+                                                    'title': t_name,
+                                                    'artist': artist_str,
+                                                    'duration': format_duration_ms(duration_ms),
+                                                    'thumbnail': thumbnail,
+                                                    'url': f"https://open.spotify.com/track/{track.get('id')}",
+                                                    'platform': 'spotify',
+                                                    'matchScore': sp_score
+                                                })
                         except Exception as e:
                             print("Spotify recommendations failed:", e)
 
@@ -3375,6 +3424,8 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                         continue
                     if is_vibe_polluted(c_title, seed_title=title, seed_artist=artist):
                         continue
+                    if is_track_filtered_by_removal(removed_penalties, track_id='', title=c_title, artist=c_artist, match_score=0.75):
+                        continue
                     rep_cap = 1 if exploration_val >= 0.7 else 2
                     if artist_rec_counts.get(main_art, 0) >= rep_cap:
                         continue
@@ -3382,7 +3433,10 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                     yt_match = search_youtube(f"{c_title} {c_artist}", limit=1)
                     if yt_match and yt_match[0].get('id'):
                         song_obj = yt_match[0]
+                        if is_track_filtered_by_removal(removed_penalties, track_id=song_obj.get('id', ''), title=song_obj.get('title', c_title), artist=song_obj.get('artist', c_artist), match_score=0.75):
+                            continue
                         song_obj['platform'] = platform if platform in ('youtube', 'spotify') else 'youtube'
+                        song_obj['matchScore'] = 0.75
                         if platform == 'spotify':
                             song_obj['isFallback'] = True
                         seen_rec_keys.add(c_key)
@@ -4917,6 +4971,23 @@ class AetherPlayerHandler(SimpleHTTPRequestHandler):
                 if 'avatar' in data: config['avatar'] = data['avatar']
                 if 'currentTheme' in data: config['currentTheme'] = data['currentTheme']
                 if 'customThemes' in data: config['customThemes'] = data['customThemes']
+                if 'removedTrackPenalties' in data and isinstance(data['removedTrackPenalties'], dict):
+                    sanitized_penalties = {}
+                    for k, v in list(data['removedTrackPenalties'].items())[:500]:
+                        if not isinstance(k, str) or len(k) > 200 or not isinstance(v, dict):
+                            continue
+                        cnt = max(0, min(100, int(v.get('count', 0) or 0)))
+                        if cnt <= 0:
+                            continue
+                        ids_list = [str(i)[:64] for i in (v.get('ids') or []) if isinstance(i, str)][:10]
+                        sanitized_penalties[k] = {
+                            'count': cnt,
+                            'ids': ids_list,
+                            'title': str(v.get('title', ''))[:200],
+                            'artist': str(v.get('artist', ''))[:200],
+                            'updatedAt': int(v.get('updatedAt', 0) or 0)
+                        }
+                    config['removedTrackPenalties'] = sanitized_penalties
                 write_config(config, user_id)
                 self.wfile.write(b'{"success": true, "message": "Settings saved"}')
             except Exception as e:

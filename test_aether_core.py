@@ -693,5 +693,46 @@ class TestAetherCore(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_listenbrainz_no_global_chart_pollution(self):
+        # When listenbrainzUsername is unset, get_listenbrainz_recommendations must return []
+        # rather than injecting unrelated global pop charts (e.g. BTS) into genre queues
+        orig_conf = server.read_config()
+        test_conf = dict(orig_conf)
+        test_conf['listenbrainzUsername'] = ''
+        server.write_config(test_conf)
+        server._RECOMMENDATION_SOURCE_CACHE.pop("listenbrainz:__sitewide__", None)
+        try:
+            res = server.get_listenbrainz_recommendations(artist="Jeckyll & Hyde", title="Freefall", limit=10)
+            self.assertEqual(res, [])
+        finally:
+            server.write_config(orig_conf)
+
+    def test_queue_removal_strike_and_permanent_block(self):
+        penalties = {
+            server.normalize_track_key("SWIM", "BTS"): {
+                "count": 1,
+                "ids": ["bts_swim_1"],
+                "title": "SWIM",
+                "artist": "BTS"
+            },
+            server.normalize_track_key("Blocked Song", "Spam Artist"): {
+                "count": 3,
+                "ids": ["blocked_id_1"],
+                "title": "Blocked Song",
+                "artist": "Spam Artist"
+            }
+        }
+        # 1 strike: filtered when matchScore < 0.95, allowed when matchScore >= 0.95
+        self.assertTrue(server.is_track_filtered_by_removal(penalties, track_id="bts_swim_1", title="SWIM", artist="BTS", match_score=0.80))
+        self.assertTrue(server.is_track_filtered_by_removal(penalties, track_id="other_id", title="SWIM", artist="BTS", match_score=0.94))
+        self.assertFalse(server.is_track_filtered_by_removal(penalties, track_id="bts_swim_1", title="SWIM", artist="BTS", match_score=0.95))
+
+        # 3+ strikes: permanently blocked regardless of matchScore (even 1.0)
+        self.assertTrue(server.is_track_filtered_by_removal(penalties, track_id="blocked_id_1", title="Blocked Song", artist="Spam Artist", match_score=1.0))
+        self.assertTrue(server.is_track_filtered_by_removal(penalties, track_id="reupload_id", title="Blocked Song", artist="Spam Artist", match_score=0.99))
+
+        # Unpenalized track: allowed at any score
+        self.assertFalse(server.is_track_filtered_by_removal(penalties, track_id="hardstyle_1", title="Outside World", artist="Jeckyll & Hyde", match_score=0.60))
+
 if __name__ == '__main__':
     unittest.main()

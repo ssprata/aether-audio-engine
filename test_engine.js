@@ -682,8 +682,47 @@ setTimeout(async () => {
   sandbox.localStorage.setItem = origSetItem;
   console.log(' -> PASSED: Queue UI batch cap and deferred playback session save verified');
 
+  // Test 13: Queue-removal suppression (<95% match) and 3-strike permanent block
+  console.log('[Test 13] Testing queue-removal 95% threshold and 3-strike permanent blocklist...');
+  state.removedTrackPenalties = {};
+  const annoyingTrack = { id: 'bts_swim_id', title: 'SWIM', artist: 'BTS' };
+
+  // Removal 1 & 2: suppressed below 0.95, allowed at >= 0.95
+  const c1 = sandbox.recordQueueTrackRemoval(annoyingTrack);
+  assert.strictEqual(c1, 1, 'First removal must set strike count to 1');
+  assert.strictEqual(sandbox.shouldSuppressRemovedTrack({ ...annoyingTrack, matchScore: 0.75 }), true, '1-strike track below 0.95 must be suppressed');
+  assert.strictEqual(sandbox.shouldSuppressRemovedTrack({ ...annoyingTrack, matchScore: 0.95 }), false, '1-strike track at 0.95 matchScore may pass');
+
+  const c2 = sandbox.recordQueueTrackRemoval({ id: 'bts_swim_alt_id', title: 'SWIM', artist: 'BTS' });
+  assert.strictEqual(c2, 2, 'Second removal by same normalized title+artist must increment strike count to 2');
+  assert.strictEqual(sandbox.shouldSuppressRemovedTrack({ id: 'bts_swim_id', title: 'SWIM', artist: 'BTS', matchScore: 0.94 }), true, '2-strike track below 0.95 must be suppressed');
+
+  // Removal 3: permanently blocked even at 1.00 matchScore
+  const c3 = sandbox.recordQueueTrackRemoval(annoyingTrack);
+  assert.strictEqual(c3, 3, 'Third removal must reach permanent block threshold 3');
+  assert.strictEqual(sandbox.shouldSuppressRemovedTrack({ id: 'other_reupload', title: 'SWIM', artist: 'BTS', matchScore: 1.0 }), true, '3-strike track must be permanently blocked even at 1.0 match');
+  console.log(' -> PASSED: Queue-removal 95% suppression and 3-strike permanent blocklist verified');
+
+  // Test 14: Mobile-only loudness boost keeps desktop at 1.0x and boosts AndroidAudio to 1.75x
+  console.log('[Test 14] Testing mobile-only loudness boost isolation...');
+  delete sandbox.window.AndroidAudio;
+  state.volume = 100;
+  state.isMuted = false;
+  assert.strictEqual(sandbox.isActualMobileAudioDevice(), false, 'Desktop must not trigger mobile audio boost');
+  assert.strictEqual(sandbox.getMobileLoudnessMultiplier(), 1.0, 'Desktop loudness multiplier must remain 1.0');
+  sandbox.applyVolume();
+  assert.strictEqual(AetherAudioEngine.masterGain.gain.value, 1.0, 'Desktop 100% gain must stay exact unity 1.0');
+
+  sandbox.window.AndroidAudio = {};
+  assert.strictEqual(sandbox.isActualMobileAudioDevice(), true, 'AndroidAudio bridge must enable mobile audio boost');
+  assert.strictEqual(sandbox.getMobileLoudnessMultiplier(), 1.75, 'Mobile loudness multiplier must be 1.75 (+4.9 dB)');
+  sandbox.applyVolume();
+  assert.strictEqual(AetherAudioEngine.masterGain.gain.value, 1.75, 'Mobile 100% volume must apply 1.75x preamp gain');
+  delete sandbox.window.AndroidAudio;
+  console.log(' -> PASSED: Mobile-only loudness boost verified with desktop unchanged');
+
   console.log('\n============================================================');
-  console.log('ALL 12 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
+  console.log('ALL 14 REAL AUDIO ENGINE AND STATE MACHINE TESTS PASSED!');
   console.log('============================================================\n');
   process.exit(0);
 }, 30);

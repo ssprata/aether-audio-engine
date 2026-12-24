@@ -172,10 +172,34 @@ function isMobileDevice() {
   return false;
 }
 
+function isActualMobileAudioDevice() {
+  try {
+    if (typeof window !== 'undefined' && window.AndroidAudio) return true;
+    if (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')) return true;
+  } catch (e) {}
+  return false;
+}
+
+function getMobileLoudnessMultiplier() {
+  // Compensate for YouTube -14 LUFS headroom in Android WebView AudioContext so mobile matches Spotify loudness
+  return isActualMobileAudioDevice() ? 1.75 : 1.0;
+}
+
 function getInitialVolume() {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('aether_volume');
+      if (isActualMobileAudioDevice()) {
+        const migrated = localStorage.getItem('aether_mobile_vol_migrated_v1');
+        if (migrated !== '1') {
+          localStorage.setItem('aether_mobile_vol_migrated_v1', '1');
+          const parsedSaved = (saved !== null && saved !== '') ? parseInt(saved, 10) : NaN;
+          if (isNaN(parsedSaved) || parsedSaved === 70) {
+            localStorage.setItem('aether_volume', '100');
+            return 100;
+          }
+        }
+      }
       if (saved !== null && saved !== '') {
         const parsed = parseInt(saved, 10);
         if (!isNaN(parsed)) return Math.max(0, Math.min(100, parsed));
@@ -247,7 +271,12 @@ let state = {
   masterEqSettings: { low: 0, mid: 0, high: 0, preset: 'flat' },
   exploration: 0.5,
   skippedTrackIds: new Set(),
-  skippedArtists: new Set()
+  skippedArtists: new Set(),
+  removedTrackPenalties: (() => {
+    try {
+      return (typeof localStorage !== 'undefined' && JSON.parse(localStorage.getItem('aether_removed_track_penalties') || '{}')) || {};
+    } catch (e) { return {}; }
+  })()
 };
 
 // Player Reference variables
@@ -398,15 +427,24 @@ const AetherAudioEngine = {
       this.masterGain = this.ctx.createGain();
       const initVol = (state.isMuted ? 0 : (state.volume !== undefined ? state.volume : 70)) / 100;
       const initEffective = initVol >= 0.999 ? 1.0 : (initVol > 0 ? Math.max(0.005, Math.pow(initVol, 2.2)) : 0);
-      this.masterGain.gain.setValueAtTime(initEffective, this.ctx.currentTime);
+      const mobileBoost = (typeof getMobileLoudnessMultiplier === 'function') ? getMobileLoudnessMultiplier() : 1.0;
+      this.masterGain.gain.setValueAtTime(initEffective * mobileBoost, this.ctx.currentTime);
 
-      // Limiter / Brickwall Compressor to prevent digital clipping when boosting EQ
+      // Limiter / Brickwall Compressor to prevent digital clipping when boosting EQ or mobile preamp
       this.limiter = this.ctx.createDynamicsCompressor();
-      this.limiter.threshold.setValueAtTime(-1.0, this.ctx.currentTime);
-      this.limiter.knee.setValueAtTime(3.0, this.ctx.currentTime);
-      this.limiter.ratio.setValueAtTime(20.0, this.ctx.currentTime);
-      this.limiter.attack.setValueAtTime(0.002, this.ctx.currentTime);
-      this.limiter.release.setValueAtTime(0.1, this.ctx.currentTime);
+      if (isActualMobileAudioDevice()) {
+        this.limiter.threshold.setValueAtTime(-0.5, this.ctx.currentTime);
+        this.limiter.knee.setValueAtTime(0.0, this.ctx.currentTime);
+        this.limiter.ratio.setValueAtTime(20.0, this.ctx.currentTime);
+        this.limiter.attack.setValueAtTime(0.001, this.ctx.currentTime);
+        this.limiter.release.setValueAtTime(0.08, this.ctx.currentTime);
+      } else {
+        this.limiter.threshold.setValueAtTime(-1.0, this.ctx.currentTime);
+        this.limiter.knee.setValueAtTime(3.0, this.ctx.currentTime);
+        this.limiter.ratio.setValueAtTime(20.0, this.ctx.currentTime);
+        this.limiter.attack.setValueAtTime(0.002, this.ctx.currentTime);
+        this.limiter.release.setValueAtTime(0.1, this.ctx.currentTime);
+      }
 
       // Global Master Equalizer (LowShelf, Peaking Mids/Vocals, HighShelf)
       this.masterEq.low = this.ctx.createBiquadFilter();
@@ -466,7 +504,8 @@ const AetherAudioEngine = {
 
   setMasterVolume(ratio) {
     if (this.masterGain && this.ctx) {
-      const effective = ratio <= 0.001 ? 0 : Math.max(0, Math.min(1, ratio));
+      const mobileBoost = (typeof getMobileLoudnessMultiplier === 'function') ? getMobileLoudnessMultiplier() : 1.0;
+      const effective = ratio <= 0.001 ? 0 : Math.max(0, Math.min(1, ratio)) * mobileBoost;
       this.masterGain.gain.setTargetAtTime(effective, this.ctx.currentTime, 0.03);
     }
     if (this.deckA && this.deckA.audio) {
@@ -828,7 +867,8 @@ const AetherPreviewController = {
       try {
         const now = AetherAudioEngine.ctx.currentTime;
         const vol = (state.isMuted ? 0 : (state.volume !== undefined ? state.volume : 70)) / 100;
-        const eff = vol >= 0.999 ? 1.0 : (vol > 0 ? Math.max(0.005, Math.pow(vol, 2.2)) : 0);
+        const mobileBoost = (typeof getMobileLoudnessMultiplier === 'function') ? getMobileLoudnessMultiplier() : 1.0;
+        const eff = (vol >= 0.999 ? 1.0 : (vol > 0 ? Math.max(0.005, Math.pow(vol, 2.2)) : 0)) * mobileBoost;
         AetherAudioEngine.masterGain.gain.cancelScheduledValues(now);
         AetherAudioEngine.masterGain.gain.setTargetAtTime(eff, now, 0.15);
       } catch (e) {}
@@ -3779,6 +3819,25 @@ async function loadServerSettings() {
         applyCurrentTheme();
         setupUI(); // refresh visual controls to match settings
       }
+
+      // 5. Queue-Removed Track Penalties / Blocklist
+      if (config.removedTrackPenalties && typeof config.removedTrackPenalties === 'object') {
+        if (!state.removedTrackPenalties || typeof state.removedTrackPenalties !== 'object') {
+          state.removedTrackPenalties = {};
+        }
+        for (const [k, entry] of Object.entries(config.removedTrackPenalties)) {
+          if (!entry || typeof entry !== 'object') continue;
+          const existing = state.removedTrackPenalties[k];
+          const existingCount = existing ? (Number(existing.count) || 0) : 0;
+          const serverCount = Number(entry.count) || 0;
+          if (serverCount > existingCount) {
+            state.removedTrackPenalties[k] = entry;
+          }
+        }
+        try {
+          localStorage.setItem('aether_removed_track_penalties', JSON.stringify(state.removedTrackPenalties));
+        } catch (e) {}
+      }
     }
   } catch (e) {
     console.error('Failed to load server settings:', e);
@@ -6682,9 +6741,11 @@ function animateTrackMetadataUpdate(song, isDjTransition = false) {
     }
   };
 
-  // If initial load or idle player, apply immediately without exit transition
+  // If initial load, idle player, or window is backgrounded/unfocused, apply immediately without GPU blur/transform animation
   const currentTitle = document.getElementById('playerSongTitle')?.textContent;
-  if (!currentTitle || currentTitle === 'No Song Playing') {
+  const isUnfocusedOrBackgrounded = (typeof isAppVisible !== 'undefined' && !isAppVisible) ||
+    (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus());
+  if (!currentTitle || currentTitle === 'No Song Playing' || isUnfocusedOrBackgrounded) {
     cleanAllAnimClasses();
     applyDomUpdates();
     return;
@@ -9147,6 +9208,87 @@ const BANNED_VIBE_TERMS = [
   'mashup', 'pitch shifted', 'reaction'
 ];
 
+function normalizeTrackPenaltyKey(title, artist) {
+  const t = String(title || '').toLowerCase().replace(/[^\w\s]/g, '').trim();
+  const a = String(artist || '').toLowerCase().replace(/[^\w\s]/g, '').trim();
+  return `${t}::${a}`;
+}
+
+function getRemovedTrackCount(track) {
+  if (!track || !state.removedTrackPenalties || typeof state.removedTrackPenalties !== 'object') return 0;
+  let best = 0;
+  const key = normalizeTrackPenaltyKey(track.title, track.artist);
+  if (key && key !== '::' && state.removedTrackPenalties[key]) {
+    best = Math.max(best, Number(state.removedTrackPenalties[key].count) || 0);
+  }
+  if (track.id) {
+    const tid = String(track.id);
+    for (const entry of Object.values(state.removedTrackPenalties)) {
+      if (entry && Array.isArray(entry.ids) && entry.ids.includes(tid)) {
+        best = Math.max(best, Number(entry.count) || 0);
+      }
+    }
+  }
+  return best;
+}
+
+function recordQueueTrackRemoval(track) {
+  if (!track) return 0;
+  if (!state.removedTrackPenalties || typeof state.removedTrackPenalties !== 'object') {
+    state.removedTrackPenalties = {};
+  }
+  const key = normalizeTrackPenaltyKey(track.title, track.artist);
+  const storageKey = (key && key !== '::') ? key : `id::${String(track.id || Date.now())}`;
+  const existing = state.removedTrackPenalties[storageKey] || {
+    count: 0,
+    ids: [],
+    title: String(track.title || ''),
+    artist: String(track.artist || ''),
+    updatedAt: 0
+  };
+  const nextCount = (Number(existing.count) || 0) + 1;
+  const ids = Array.isArray(existing.ids) ? [...existing.ids] : [];
+  if (track.id && !ids.includes(String(track.id))) {
+    ids.push(String(track.id));
+  }
+  state.removedTrackPenalties[storageKey] = {
+    count: nextCount,
+    ids: ids.slice(-10),
+    title: String(track.title || existing.title || ''),
+    artist: String(track.artist || existing.artist || ''),
+    updatedAt: Date.now()
+  };
+
+  // Cap penalty map size at 500 entries (evict oldest)
+  const allKeys = Object.keys(state.removedTrackPenalties);
+  if (allKeys.length > 500) {
+    allKeys
+      .sort((a, b) => (state.removedTrackPenalties[a]?.updatedAt || 0) - (state.removedTrackPenalties[b]?.updatedAt || 0))
+      .slice(0, allKeys.length - 500)
+      .forEach(oldKey => delete state.removedTrackPenalties[oldKey]);
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('aether_removed_track_penalties', JSON.stringify(state.removedTrackPenalties));
+    }
+  } catch (e) {}
+  if (typeof syncSettingsToServer === 'function') {
+    syncSettingsToServer({ removedTrackPenalties: state.removedTrackPenalties });
+  }
+  return nextCount;
+}
+
+function shouldSuppressRemovedTrack(track) {
+  const count = getRemovedTrackCount(track);
+  if (count >= 3) return true;
+  if (count > 0) {
+    const score = Number(track && track.matchScore !== undefined ? track.matchScore : 0);
+    return !isFinite(score) || score < 0.95;
+  }
+  return false;
+}
+
 function isDuplicateTrack(track, seedTrack) {
   if (!track || !seedTrack) return false;
   if (track.id && seedTrack.id && track.id === seedTrack.id) return true;
@@ -9216,7 +9358,8 @@ async function fetchAndRenderRecommendations(song) {
     _recAbortController = controller;
 
     try {
-      const url = `/api/recommendations?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist || '')}&platform=${song.platform}&track_id=${song.id || ''}`;
+      const negArtists = [...(state.skippedArtists || [])].slice(-10).join(',');
+      const url = `/api/recommendations?title=${encodeURIComponent(song.title)}&artist=${encodeURIComponent(song.artist || '')}&platform=${song.platform}&track_id=${song.id || ''}&exploration=${state.exploration || 0.5}&negative_artists=${encodeURIComponent(negArtists)}`;
       const response = await fetch(url, controller ? { signal: controller.signal } : undefined);
       if (!response.ok) throw new Error('Failed to fetch recommendations');
 
@@ -9231,7 +9374,7 @@ async function fetchAndRenderRecommendations(song) {
         return;
       }
 
-      const filteredTracks = data.filter(track => !isDuplicateTrack(track, song));
+      const filteredTracks = data.filter(track => !isDuplicateTrack(track, song) && !shouldSuppressRemovedTrack(track));
 
       if (filteredTracks.length === 0) {
         if (grid) grid.innerHTML = '<div style="grid-column: 1/-1; text-align: center; color: var(--text-secondary); padding: 20px;">No similar vibes found.</div>';
@@ -9336,7 +9479,7 @@ async function fetchStationVibesForSong(seedSong, options = {}) {
       const filtered = data.filter(track => {
         const notInQueue = !state.playQueue.some(q => q.id === track.id);
         const notDupeOfSeed = !isDuplicateTrack(track, seedSong);
-        return notInQueue && notDupeOfSeed;
+        return notInQueue && notDupeOfSeed && !shouldSuppressRemovedTrack(track);
       });
 
       const tagged = assignQueueUids(filtered);
@@ -9407,7 +9550,7 @@ async function extendStationQueue(playImmediately = false) {
       const filtered = data.filter(track => {
         const notInQueue = !state.playQueue.some(q => q.id === track.id);
         const notDupeOfSeed = !isDuplicateTrack(track, seed);
-        return notInQueue && notDupeOfSeed;
+        return notInQueue && notDupeOfSeed && !shouldSuppressRemovedTrack(track);
       });
 
       if (filtered.length > 0) {
@@ -9571,11 +9714,18 @@ function renderQueueUI() {
               state.unshuffledQueue.splice(uIdx, 1);
             }
           }
+          const strikeCount = removed ? recordQueueTrackRemoval(removed) : 0;
           renderQueueUI();
           if (window.AetherJam && window.AetherJam.isActive && typeof window.AetherJam.broadcastQueue === 'function') {
             window.AetherJam.broadcastQueue(state.playQueue, state.currentQueueIndex);
           }
-          showToast('Removed from queue');
+          if (strikeCount >= 3) {
+            showToast(`Removed & permanently blocked from recommendations`);
+          } else if (strikeCount > 0) {
+            showToast(`Removed — will avoid unless 95%+ match (${strikeCount}/3)`);
+          } else {
+            showToast('Removed from queue');
+          }
         });
       }
 
